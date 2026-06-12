@@ -10,6 +10,7 @@ import pytest
 
 from historian.git_extractor import (
     CommitRecord,
+    extract_commit,
     extract_commits,
     group_files,
     is_noise,
@@ -210,3 +211,13 @@ def test_resolve_ref_unknown_raises(sample_repo):
 
     with pytest.raises(ValueError, match="Unknown ref"):
         resolve_ref(repo_path, "does-not-exist")
+
+
+def test_extract_commit_by_sha(sample_repo):
+    repo_path = str(sample_repo.working_dir)
+    head_sha = sample_repo.head.commit.hexsha
+
+    record = extract_commit(repo_path, head_sha)
+
+    assert record.sha == head_sha
+    assert record.message

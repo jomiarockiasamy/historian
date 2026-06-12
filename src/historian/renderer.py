@@ -101,15 +101,26 @@ def _follow_up_questions(commit_summaries: list[dict[str, Any]], limit: int = 3)
         ),
     )
     questions: list[str] = []
-    for summary in ranked[:limit]:
+    for summary in ranked:
+        if len(questions) >= limit:
+            break
         sha = _short_sha(str(summary.get("sha", "")))
         headline = summary.get("headline", "this change")
         risk = str(summary.get("risk", "low")).lower()
         questions.append(
             f"What is the full blast radius of `{sha}` ({headline}), rated {risk} risk?"
         )
-    while len(questions) < limit:
-        questions.append("Which commit in this range needs the deepest review before release?")
+
+    fallbacks = [
+        "Which commit in this range needs the deepest review before release?",
+        "Which file groups saw the most churn in this range?",
+        "What regression tests should cover these changes before release?",
+    ]
+    for candidate in fallbacks:
+        if len(questions) >= limit:
+            break
+        if candidate not in questions:
+            questions.append(candidate)
     return questions[:limit]
 
 

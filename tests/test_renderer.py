@@ -83,6 +83,37 @@ def test_render_chapter_contains_required_sections(
     assert "from v1.0.0..v1.1.0 -->" in content
 
 
+def test_render_chapter_follow_up_questions_are_unique(
+    tmp_path: Path,
+    release_summary_md: str,
+) -> None:
+    single_commit = [
+        {
+            "sha": "aaa1111111111111111111111111111111111",
+            "headline": "Add checkout validation",
+            "change_type": "feature",
+            "risk": "high",
+            "file_groups": {"java": ["src/Checkout.java"]},
+        }
+    ]
+    path = render_chapter(
+        release_summary_md,
+        single_commit,
+        "v1.0.0",
+        "v1.1.0",
+        tmp_path,
+    )
+    content = path.read_text(encoding="utf-8")
+    ask_section = content.split("## Ask the historian", 1)[1]
+    questions = [
+        line[2:].strip()
+        for line in ask_section.splitlines()
+        if line.startswith("- ")
+    ]
+    assert len(questions) == 3
+    assert len(questions) == len(set(questions))
+
+
 def test_render_chapter_backs_up_existing_file(
     tmp_path: Path,
     release_summary_md: str,

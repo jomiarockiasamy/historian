@@ -200,6 +200,16 @@ def _commit_to_record(repo: git.Repo, commit: git.Commit) -> CommitRecord:
     return record
 
 
+def extract_commit(repo_path: str, sha: str) -> CommitRecord:
+    """Return a single commit record by SHA."""
+    repo = _open_repo(repo_path)
+    try:
+        commit = repo.commit(sha)
+    except (git.BadName, ValueError) as exc:
+        raise ValueError(f"Unknown commit SHA: {sha!r}") from exc
+    return _commit_to_record(repo, commit)
+
+
 def extract_commits(
     repo_path: str,
     from_ref: str,
@@ -212,7 +222,8 @@ def extract_commits(
     to_sha = resolve_ref(repo_path, to_ref, branch)
 
     if from_sha == to_sha:
-        return []
+        commit = repo.commit(to_sha)
+        return [_commit_to_record(repo, commit)]
 
     commits = list(repo.iter_commits(f"{from_sha}..{to_sha}"))
     commits.reverse()

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import re
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -13,14 +15,16 @@ from rich.progress import Progress, SpinnerColumn, TextColumn
 
 from historian import __version__
 from historian.ai import (
+    DailyQuotaExceededError,
     check_drift,
     generate_module_purpose,
     set_cache_dir,
+    summarize_commit,
     summarize_commits,
     summarize_release,
 )
-from historian.config import get_anthropic_api_key
-from historian.git_extractor import extract_commits, list_tags, resolve_ref
+from historian.config import get_anthropic_api_key, get_groq_api_key, get_llm_provider
+from historian.git_extractor import extract_commit, extract_commits, list_tags, resolve_ref
 from historian.renderer import (
     render_chapter,
     render_drift_report,
@@ -81,10 +85,20 @@ def _fail(message: str) -> None:
 
 
 def _validate_api_key() -> None:
+    provider = get_llm_provider()
+    if provider == "groq":
+        if not get_groq_api_key():
+            _fail(
+                "GROQ_API_KEY is not set. "
+                "Get a free key at https://console.groq.com and add it to .env, "
+                "or set LLM_PROVIDER=anthropic to use Anthropic instead."
+            )
+        return
     if not get_anthropic_api_key():
         _fail(
             "ANTHROPIC_API_KEY is not set. "
-            "Add it to your environment or a .env file in the working directory."
+            "Add it to your environment or a .env file in the working directory, "
+            "or set LLM_PROVIDER=groq to use Groq instead."
         )
 
 
@@ -132,6 +146,99 @@ def _file_group_stats(commits: list[Any]) -> dict[str, int]:
 def _configure_repo_context(repo: Path) -> None:
     set_cache_dir(repo / ".historian-cache")
     os.chdir(repo)
+
+
+def _resolve_repo_path(path: Path, repo: Path) -> Path:
+    """Resolve a user path relative to the target repo when not absolute."""
+    if path.is_absolute():
+        return path.resolve()
+    return (repo / path).resolve()
+
+
+def _section_body(text: str, heading: str) -> str:
+    pattern = rf"^##\s+{re.escape(heading)}\s*$"
+    match = re.search(pattern, text, flags=re.MULTILINE)
+    if not match:
+        return ""
+    start = match.end()
+    next_heading = re.search(r"^##\s+", text[start:], flags=re.MULTILINE)
+    end = start + next_heading.start() if next_heading else len(text)
+    return text[start:end].strip()
+
+
+def _load_module_purpose_from_doc(module_path: Path) -> dict[str, Any]:
+    text = module_path.read_text(encoding="utf-8")
+    title_match = re.search(r"^#\s+Module:\s+(.+)$", text, flags=re.MULTILINE)
+    module_name = title_match.group(1).strip() if title_match else module_path.stem
+
+    purpose = _section_body(text, "Purpose")
+    what_it_does = _section_body(text, "What it does") or purpose
+    key_files: list[str] = []
+    key_files_block = _section_body(text, "Key files")
+    for line in key_files_block.splitlines():
+        file_match = re.match(r"^-\s+`([^`]+)`", line.strip())
+        if file_match:
+            key_files.append(file_match.group(1))
+
+    return {
+        "module_name": module_name,
+        "purpose": purpose or f"The {module_name} module.",
+        "what_it_does": what_it_does,
+        "key_files": key_files,
+    }
+
+
+def _commits_for_module(
+    module_name: str,
+    commit_summaries: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    prefix = module_name.replace("\\", "/").rstrip("/") + "/"
+    matched: list[dict[str, Any]] = []
+    for summary in commit_summaries:
+        groups = summary.get("file_groups", {})
+        files: list[str] = []
+        if isinstance(groups, dict):
+            for group_files in groups.values():
+                if isinstance(group_files, list):
+                    files.extend(str(path) for path in group_files)
+        if any(
+            file_path.replace("\\", "/").startswith(prefix)
+            or file_path.replace("\\", "/") == module_name.replace("\\", "/")
+            for file_path in files
+        ):
+            matched.append(summary)
+            continue
+        areas = summary.get("affected_areas", [])
+        if isinstance(areas, list) and any(
+            module_name.lower() in str(area).lower() for area in areas
+        ):
+            matched.append(summary)
+    return matched
+
+
+def _update_module_docs_from_summaries(
+    commit_summaries: list[dict[str, Any]],
+    output_dir: Path,
+) -> int:
+    """Refresh Recent changes in existing module docs after a read run."""
+    modules_dir = output_dir / "docs" / "modules"
+    if not modules_dir.is_dir():
+        return 0
+
+    updated = 0
+    for module_path in sorted(modules_dir.glob("*.md")):
+        purpose = _load_module_purpose_from_doc(module_path)
+        recent = _commits_for_module(purpose["module_name"], commit_summaries)
+        if not recent:
+            continue
+        render_module_doc(
+            purpose["module_name"],
+            purpose,
+            recent,
+            output_dir,
+        )
+        updated += 1
+    return updated
 
 
 def run_read_pipeline(
@@ -193,6 +300,16 @@ def run_read_pipeline(
             output_dir,
         )
         progress.update(render_task, description="Chapter rendered")
+
+        module_task = progress.add_task("Updating module docs...", total=None)
+        updated_modules = _update_module_docs_from_summaries(commit_summaries, output_dir)
+        if updated_modules:
+            progress.update(
+                module_task,
+                description=f"Updated Recent changes in {updated_modules} module doc(s)",
+            )
+        else:
+            progress.update(module_task, description="No module docs to update")
 
     return chapter_path, release_summary_md, commit_summaries
 
@@ -283,6 +400,8 @@ def read(
         console.print(f"[green]Wrote chapter:[/green] {chapter_path.resolve()}")
     except SystemExit:
         raise
+    except DailyQuotaExceededError as exc:
+        _fail(str(exc))
     except HistorianError as exc:
         _fail(str(exc))
     except Exception as exc:  # noqa: BLE001 - CLI boundary
@@ -309,10 +428,11 @@ def fact_check(
         repo = _validate_repo(repo_path)
         out = output_dir or repo
         start = from_ref or _default_from_ref(repo)
+        resolved_doc = _resolve_repo_path(doc_path, repo)
 
-        if not doc_path.exists():
-            _fail(f"Design document not found: {doc_path}")
-        design_doc_text = doc_path.read_text(encoding="utf-8")
+        if not resolved_doc.exists():
+            _fail(f"Design document not found: {resolved_doc}")
+        design_doc_text = resolved_doc.read_text(encoding="utf-8")
 
         _, release_summary_md, _ = run_read_pipeline(repo, start, to_ref, branch, out)
 
@@ -338,6 +458,8 @@ def fact_check(
             raise SystemExit(1)
     except SystemExit:
         raise
+    except DailyQuotaExceededError as exc:
+        _fail(str(exc))
     except HistorianError as exc:
         _fail(str(exc))
     except Exception as exc:  # noqa: BLE001
@@ -384,6 +506,8 @@ def bootstrap(repo_path: Path, output_dir: Path | None) -> None:
         console.print(f"[green]Wrote {len(module_docs)} module doc(s) under[/green] {(out / 'docs' / 'modules').resolve()}")
     except SystemExit:
         raise
+    except DailyQuotaExceededError as exc:
+        _fail(str(exc))
     except HistorianError as exc:
         _fail(str(exc))
     except Exception as exc:  # noqa: BLE001
@@ -422,6 +546,71 @@ def onboard(repo_path: Path) -> None:
         console.print(f"[green]Wrote onboarding doc:[/green] {start_path.resolve()}")
     except SystemExit:
         raise
+    except DailyQuotaExceededError as exc:
+        _fail(str(exc))
+    except HistorianError as exc:
+        _fail(str(exc))
+    except Exception as exc:  # noqa: BLE001
+        _fail(str(exc))
+
+
+@main.command()
+@click.option("--repo", "repo_path", type=click.Path(path_type=Path), required=True)
+@click.option("--sha", required=True, help="Full or short commit SHA to summarize.")
+@click.option(
+    "--commit/--no-commit",
+    default=True,
+    help="Git-commit the cache file after summarizing.",
+)
+def record(repo_path: Path, sha: str, commit: bool) -> None:
+    """Summarize a single commit into the on-disk cache (for CI incremental updates)."""
+    try:
+        repo = _validate_repo(repo_path)
+        _validate_api_key()
+        _configure_repo_context(repo)
+
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            console=console,
+        ) as progress:
+            task = progress.add_task(f"Recording {sha}...", total=None)
+            commit_record = extract_commit(str(repo), sha)
+            summary = summarize_commit(commit_record)
+            cache_file = repo / ".historian-cache" / f"{commit_record.sha}.json"
+            progress.update(task, description="Summary cached")
+
+        console.print(
+            f"[green]Cached summary:[/green] {cache_file.resolve()} "
+            f"({summary.get('headline', 'ok')})"
+        )
+
+        if commit:
+            if not cache_file.exists():
+                _fail(f"Expected cache file was not written: {cache_file}")
+            short = commit_record.sha[:7]
+            subprocess.run(
+                ["git", "add", "-f", str(cache_file.relative_to(repo))],
+                cwd=repo,
+                check=True,
+            )
+            subprocess.run(
+                [
+                    "git",
+                    "commit",
+                    "-m",
+                    f"historian: cache summary for {short}",
+                ],
+                cwd=repo,
+                check=True,
+            )
+            console.print("[green]Committed cache file to git.[/green]")
+    except subprocess.CalledProcessError as exc:
+        _fail(f"Git command failed (exit {exc.returncode}).")
+    except SystemExit:
+        raise
+    except DailyQuotaExceededError as exc:
+        _fail(str(exc))
     except HistorianError as exc:
         _fail(str(exc))
     except Exception as exc:  # noqa: BLE001

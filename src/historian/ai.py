@@ -1,22 +1,41 @@
-"""AI interpretation layer using the Anthropic Claude API."""
+"""AI interpretation layer with multi-provider LLM support."""
 
 from __future__ import annotations
 
 import asyncio
 import json
 import re
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import anthropic
-from anthropic import AsyncAnthropic, RateLimitError
+from anthropic import AsyncAnthropic, RateLimitError as AnthropicRateLimitError
 
-from historian.config import get_anthropic_api_key
+from historian.config import (
+    get_anthropic_api_key,
+    get_groq_api_key,
+    get_llm_max_concurrent,
+    get_llm_model,
+    get_llm_provider,
+)
 from historian.git_extractor import CommitRecord
 
-MODEL = "claude-sonnet-4-6"
+try:
+    from openai import AsyncOpenAI, OpenAI, RateLimitError as OpenAIRateLimitError
+except ImportError:  # pragma: no cover
+    AsyncOpenAI = None  # type: ignore[misc, assignment]
+    OpenAI = None  # type: ignore[misc, assignment]
+    OpenAIRateLimitError = Exception  # type: ignore[misc, assignment]
+
+ANTHROPIC_DEFAULT_MODEL = "claude-sonnet-4-6"
+GROQ_DEFAULT_MODEL = "llama-3.3-70b-versatile"
+GROQ_BASE_URL = "https://api.groq.com/openai/v1"
+HISTORIAN_SYSTEM = (
+    "You are a precise codebase historian. Follow output format instructions exactly."
+)
+
 CACHE_DIR = Path(".historian-cache")
-MAX_CONCURRENT = 5
 MAX_RATE_LIMIT_RETRIES = 5
 BASE_BACKOFF_SECONDS = 1.0
 
@@ -36,34 +55,287 @@ VALID_CHANGE_TYPES = frozenset({"feature", "fix", "refactor", "config", "docs", 
 VALID_RISK_LEVELS = frozenset({"low", "medium", "high"})
 VALID_DRIFT_STATUSES = frozenset({"green", "yellow", "red"})
 
-_sync_client: anthropic.Anthropic | None = None
-_async_client: AsyncAnthropic | None = None
+_anthropic_sync: anthropic.Anthropic | None = None
+_anthropic_async: AsyncAnthropic | None = None
+_groq_sync: Any = None
+_groq_async: Any = None
 
 
-def _get_sync_client() -> anthropic.Anthropic:
-    global _sync_client
-    if _sync_client is None:
-        api_key = get_anthropic_api_key()
-        if not api_key:
-            raise RuntimeError("ANTHROPIC_API_KEY is not set")
-        _sync_client = anthropic.Anthropic(api_key=api_key)
-    return _sync_client
+class DailyQuotaExceededError(RuntimeError):
+    """Raised when the provider daily token/request quota is exhausted."""
 
-
-def _get_async_client() -> AsyncAnthropic:
-    global _async_client
-    if _async_client is None:
-        api_key = get_anthropic_api_key()
-        if not api_key:
-            raise RuntimeError("ANTHROPIC_API_KEY is not set")
-        _async_client = AsyncAnthropic(api_key=api_key)
-    return _async_client
+    def __init__(self, cached_count: int, message: str | None = None) -> None:
+        self.cached_count = cached_count
+        super().__init__(
+            message
+            or (
+                f"Daily token quota reached; re-run tomorrow, "
+                f"{cached_count} commit(s) already cached."
+            )
+        )
 
 
 def set_cache_dir(cache_dir: str | Path) -> None:
     """Point the commit summary cache at a specific directory."""
     global CACHE_DIR
     CACHE_DIR = Path(cache_dir)
+
+
+def _reset_clients_for_tests() -> None:
+    """Clear cached SDK clients (used by tests)."""
+    global _anthropic_sync, _anthropic_async, _groq_sync, _groq_async
+    _anthropic_sync = None
+    _anthropic_async = None
+    _groq_sync = None
+    _groq_async = None
+
+
+def _resolve_model(provider: str | None = None) -> str:
+    override = get_llm_model()
+    if override:
+        return override
+    active = provider or get_llm_provider()
+    if active == "groq":
+        return GROQ_DEFAULT_MODEL
+    return ANTHROPIC_DEFAULT_MODEL
+
+
+def _cached_commit_count() -> int:
+    if not CACHE_DIR.exists():
+        return 0
+    return len(list(CACHE_DIR.glob("*.json")))
+
+
+def _get_anthropic_sync() -> anthropic.Anthropic:
+    global _anthropic_sync
+    if _anthropic_sync is None:
+        api_key = get_anthropic_api_key()
+        if not api_key:
+            raise RuntimeError("ANTHROPIC_API_KEY is not set")
+        _anthropic_sync = anthropic.Anthropic(api_key=api_key)
+    return _anthropic_sync
+
+
+def _get_anthropic_async() -> AsyncAnthropic:
+    global _anthropic_async
+    if _anthropic_async is None:
+        api_key = get_anthropic_api_key()
+        if not api_key:
+            raise RuntimeError("ANTHROPIC_API_KEY is not set")
+        _anthropic_async = AsyncAnthropic(api_key=api_key)
+    return _anthropic_async
+
+
+def _get_groq_sync() -> Any:
+    global _groq_sync
+    if OpenAI is None:
+        raise RuntimeError("openai package is required for the groq provider")
+    if _groq_sync is None:
+        api_key = get_groq_api_key()
+        if not api_key:
+            raise RuntimeError("GROQ_API_KEY is not set")
+        _groq_sync = OpenAI(api_key=api_key, base_url=GROQ_BASE_URL)
+    return _groq_sync
+
+
+def _get_groq_async() -> Any:
+    global _groq_async
+    if AsyncOpenAI is None:
+        raise RuntimeError("openai package is required for the groq provider")
+    if _groq_async is None:
+        api_key = get_groq_api_key()
+        if not api_key:
+            raise RuntimeError("GROQ_API_KEY is not set")
+        _groq_async = AsyncOpenAI(api_key=api_key, base_url=GROQ_BASE_URL)
+    return _groq_async
+
+
+def _error_text(exc: BaseException) -> str:
+    parts = [str(exc)]
+    body = getattr(exc, "body", None)
+    if body is not None:
+        parts.append(str(body))
+    return " ".join(parts).lower()
+
+
+def _is_daily_quota_error(exc: BaseException) -> bool:
+    message = _error_text(exc)
+    daily_markers = (
+        "tokens per day",
+        "token quota",
+        "daily token",
+        "daily quota",
+        "day quota",
+        "per day",
+        "quota exceeded for metric",
+    )
+    if "daily" in message and "quota" in message:
+        return True
+    return any(marker in message for marker in daily_markers) and "minute" not in message
+
+
+def _is_rate_limit_error(exc: BaseException) -> bool:
+    if _is_daily_quota_error(exc):
+        return False
+    return isinstance(exc, (AnthropicRateLimitError, OpenAIRateLimitError))
+
+
+def _handle_provider_error(exc: BaseException) -> None:
+    if _is_daily_quota_error(exc):
+        raise DailyQuotaExceededError(_cached_commit_count(), str(exc)) from exc
+    raise exc
+
+
+def _call_sync_with_backoff(call_factory: Callable[[], str]) -> str:
+    delay = BASE_BACKOFF_SECONDS
+    for attempt in range(MAX_RATE_LIMIT_RETRIES):
+        try:
+            return call_factory()
+        except Exception as exc:
+            if _is_daily_quota_error(exc):
+                _handle_provider_error(exc)
+            if not _is_rate_limit_error(exc) or attempt == MAX_RATE_LIMIT_RETRIES - 1:
+                raise
+            time.sleep(delay)
+            delay *= 2
+    raise RuntimeError("unreachable")
+
+
+async def _call_async_with_backoff(coro_factory: Callable[[], Any]) -> str:
+    delay = BASE_BACKOFF_SECONDS
+    for attempt in range(MAX_RATE_LIMIT_RETRIES):
+        try:
+            return await coro_factory()
+        except Exception as exc:
+            if _is_daily_quota_error(exc):
+                _handle_provider_error(exc)
+            if not _is_rate_limit_error(exc) or attempt == MAX_RATE_LIMIT_RETRIES - 1:
+                raise
+            await asyncio.sleep(delay)
+            delay *= 2
+    raise RuntimeError("unreachable")
+
+
+def _complete_anthropic_sync(
+    prompt: str,
+    system: str,
+    max_tokens: int,
+    json_mode: bool,
+) -> str:
+    del json_mode  # Anthropic uses prompt discipline only
+    client = _get_anthropic_sync()
+    kwargs: dict[str, Any] = {
+        "model": _resolve_model("anthropic"),
+        "max_tokens": max_tokens,
+        "messages": [{"role": "user", "content": prompt}],
+    }
+    if system:
+        kwargs["system"] = system
+    response = client.messages.create(**kwargs)
+    parts: list[str] = []
+    for block in response.content:
+        if block.type == "text":
+            parts.append(block.text)
+    return "".join(parts)
+
+
+async def _complete_anthropic_async(
+    prompt: str,
+    system: str,
+    max_tokens: int,
+    json_mode: bool,
+) -> str:
+    del json_mode
+    client = _get_anthropic_async()
+    kwargs: dict[str, Any] = {
+        "model": _resolve_model("anthropic"),
+        "max_tokens": max_tokens,
+        "messages": [{"role": "user", "content": prompt}],
+    }
+    if system:
+        kwargs["system"] = system
+    response = await client.messages.create(**kwargs)
+    parts: list[str] = []
+    for block in response.content:
+        if block.type == "text":
+            parts.append(block.text)
+    return "".join(parts)
+
+
+def _complete_groq_sync(
+    prompt: str,
+    system: str,
+    max_tokens: int,
+    json_mode: bool,
+) -> str:
+    client = _get_groq_sync()
+    messages: list[dict[str, str]] = []
+    if system:
+        messages.append({"role": "system", "content": system})
+    messages.append({"role": "user", "content": prompt})
+    kwargs: dict[str, Any] = {
+        "model": _resolve_model("groq"),
+        "messages": messages,
+        "max_tokens": max_tokens,
+    }
+    if json_mode:
+        kwargs["response_format"] = {"type": "json_object"}
+    response = client.chat.completions.create(**kwargs)
+    return response.choices[0].message.content or ""
+
+
+async def _complete_groq_async(
+    prompt: str,
+    system: str,
+    max_tokens: int,
+    json_mode: bool,
+) -> str:
+    client = _get_groq_async()
+    messages: list[dict[str, str]] = []
+    if system:
+        messages.append({"role": "system", "content": system})
+    messages.append({"role": "user", "content": prompt})
+    kwargs: dict[str, Any] = {
+        "model": _resolve_model("groq"),
+        "messages": messages,
+        "max_tokens": max_tokens,
+    }
+    if json_mode:
+        kwargs["response_format"] = {"type": "json_object"}
+    response = await client.chat.completions.create(**kwargs)
+    return response.choices[0].message.content or ""
+
+
+def _complete(
+    prompt: str,
+    system: str = "",
+    max_tokens: int = 1024,
+    json_mode: bool = False,
+) -> str:
+    """Route a completion request to the configured LLM provider."""
+
+    def _call() -> str:
+        if get_llm_provider() == "groq":
+            return _complete_groq_sync(prompt, system, max_tokens, json_mode)
+        return _complete_anthropic_sync(prompt, system, max_tokens, json_mode)
+
+    return _call_sync_with_backoff(_call)
+
+
+async def _complete_async(
+    prompt: str,
+    system: str = "",
+    max_tokens: int = 1024,
+    json_mode: bool = False,
+) -> str:
+    """Async variant of _complete for batched commit summarization."""
+
+    async def _call() -> str:
+        if get_llm_provider() == "groq":
+            return await _complete_groq_async(prompt, system, max_tokens, json_mode)
+        return await _complete_anthropic_async(prompt, system, max_tokens, json_mode)
+
+    return await _call_async_with_backoff(_call)
 
 
 def _cache_path(sha: str) -> Path:
@@ -103,18 +375,11 @@ def _parse_json_response(text: str) -> dict[str, Any]:
     return json.loads(_strip_json_fences(text))
 
 
-def _extract_text(response: Any) -> str:
-    parts: list[str] = []
-    for block in response.content:
-        if block.type == "text":
-            parts.append(block.text)
-    return "".join(parts)
-
-
 def _fallback_summary(commit: CommitRecord) -> dict[str, Any]:
     headline = commit.message.splitlines()[0] if commit.message else "Unknown change"
     return {
         "sha": commit.sha,
+        "date": commit.date.strftime("%Y-%m-%d"),
         "headline": headline,
         "meaning": headline,
         "change_type": "other",
@@ -133,6 +398,7 @@ def _normalize_commit_summary(raw: dict[str, Any], commit: CommitRecord) -> dict
 
     return {
         "sha": commit.sha,
+        "date": commit.date.strftime("%Y-%m-%d"),
         "headline": str(raw.get("headline", commit.message.splitlines()[0])),
         "meaning": str(raw.get("meaning", "")),
         "change_type": change_type if change_type in VALID_CHANGE_TYPES else "other",
@@ -163,67 +429,20 @@ def _commit_prompt(commit: CommitRecord, json_reminder: bool = False) -> str:
     )
 
 
-async def _call_with_backoff(coro_factory: Any) -> Any:
-    delay = BASE_BACKOFF_SECONDS
-    for attempt in range(MAX_RATE_LIMIT_RETRIES):
-        try:
-            return await coro_factory()
-        except RateLimitError:
-            if attempt == MAX_RATE_LIMIT_RETRIES - 1:
-                raise
-            await asyncio.sleep(delay)
-            delay *= 2
-
-
-def _call_sync_with_backoff(call_factory: Any) -> Any:
-    delay = BASE_BACKOFF_SECONDS
-    for attempt in range(MAX_RATE_LIMIT_RETRIES):
-        try:
-            return call_factory()
-        except RateLimitError:
-            if attempt == MAX_RATE_LIMIT_RETRIES - 1:
-                raise
-            import time
-
-            time.sleep(delay)
-            delay *= 2
-    raise RuntimeError("unreachable")
-
-
-def _request_commit_summary(commit: CommitRecord, json_reminder: bool = False) -> str:
-    client = _get_sync_client()
-
-    def _call() -> Any:
-        return client.messages.create(
-            model=MODEL,
-            max_tokens=1024,
-            messages=[{"role": "user", "content": _commit_prompt(commit, json_reminder)}],
-        )
-
-    response = _call_sync_with_backoff(_call)
-    return _extract_text(response)
-
-
-async def _request_commit_summary_async(
-    client: AsyncAnthropic,
-    commit: CommitRecord,
-    json_reminder: bool = False,
-) -> str:
-    async def _call() -> Any:
-        return await client.messages.create(
-            model=MODEL,
-            max_tokens=1024,
-            messages=[{"role": "user", "content": _commit_prompt(commit, json_reminder)}],
-        )
-
-    response = await _call_with_backoff(_call)
-    return _extract_text(response)
-
-
 def _fetch_commit_summary(commit: CommitRecord) -> dict[str, Any]:
     attempts = [
-        _request_commit_summary(commit, json_reminder=False),
-        _request_commit_summary(commit, json_reminder=True),
+        _complete(
+            _commit_prompt(commit, json_reminder=False),
+            HISTORIAN_SYSTEM,
+            1024,
+            json_mode=True,
+        ),
+        _complete(
+            _commit_prompt(commit, json_reminder=True),
+            HISTORIAN_SYSTEM,
+            1024,
+            json_mode=True,
+        ),
     ]
     for text in attempts:
         try:
@@ -233,13 +452,20 @@ def _fetch_commit_summary(commit: CommitRecord) -> dict[str, Any]:
     return _fallback_summary(commit)
 
 
-async def _fetch_commit_summary_async(
-    client: AsyncAnthropic,
-    commit: CommitRecord,
-) -> dict[str, Any]:
+async def _fetch_commit_summary_async(commit: CommitRecord) -> dict[str, Any]:
     attempts = [
-        await _request_commit_summary_async(client, commit, json_reminder=False),
-        await _request_commit_summary_async(client, commit, json_reminder=True),
+        await _complete_async(
+            _commit_prompt(commit, json_reminder=False),
+            HISTORIAN_SYSTEM,
+            1024,
+            json_mode=True,
+        ),
+        await _complete_async(
+            _commit_prompt(commit, json_reminder=True),
+            HISTORIAN_SYSTEM,
+            1024,
+            json_mode=True,
+        ),
     ]
     for text in attempts:
         try:
@@ -261,8 +487,7 @@ def summarize_commit(commit: CommitRecord) -> dict[str, Any]:
 
 
 async def _summarize_commits_batch(commits: list[CommitRecord]) -> list[dict[str, Any]]:
-    client = _get_async_client()
-    semaphore = asyncio.Semaphore(MAX_CONCURRENT)
+    semaphore = asyncio.Semaphore(get_llm_max_concurrent())
     results: list[dict[str, Any] | None] = [None] * len(commits)
 
     async def _one(index: int, commit: CommitRecord) -> None:
@@ -272,7 +497,7 @@ async def _summarize_commits_batch(commits: list[CommitRecord]) -> list[dict[str
             return
 
         async with semaphore:
-            summary = await _fetch_commit_summary_async(client, commit)
+            summary = await _fetch_commit_summary_async(commit)
             _write_cache(commit.sha, summary)
             results[index] = summary
 
@@ -306,7 +531,7 @@ def _release_prompt(
     ]
     for summary in commit_summaries:
         lines.append(
-            f"- { _short_sha(summary.get('sha', '')) }: "
+            f"- {_short_sha(summary.get('sha', ''))}: "
             f"{summary.get('headline', '')} ({summary.get('change_type', 'other')})"
         )
     return "\n".join(lines)
@@ -319,20 +544,11 @@ def summarize_release(
     file_group_stats: dict[str, Any],
 ) -> str:
     """Return a markdown release chapter from precomputed commit summaries."""
-    client = _get_sync_client()
+    prompt = _release_prompt(commit_summaries, from_ref, to_ref, file_group_stats)
+    text = _complete(prompt, HISTORIAN_SYSTEM, max_tokens=2048, json_mode=True)
 
-    def _call() -> Any:
-        return client.messages.create(
-            model=MODEL,
-            max_tokens=2048,
-            messages=[{"role": "user", "content": _release_prompt(
-                commit_summaries, from_ref, to_ref, file_group_stats
-            )}],
-        )
-
-    response = _call_sync_with_backoff(_call)
     try:
-        release_json = _parse_json_response(_extract_text(response))
+        release_json = _parse_json_response(text)
         headline = str(release_json.get("headline", f"Release {from_ref} to {to_ref}"))
         narrative = str(release_json.get("narrative", ""))
     except (json.JSONDecodeError, TypeError, ValueError):
@@ -369,9 +585,7 @@ def summarize_release(
             if sha in seen:
                 continue
             seen.add(sha)
-            sections.append(
-                f"- `{_short_sha(sha)}` {summary.get('headline', 'Change')}"
-            )
+            sections.append(f"- `{_short_sha(sha)}` {summary.get('headline', 'Change')}")
         sections.append("")
 
     return "\n".join(sections).strip() + "\n"
@@ -384,7 +598,8 @@ def _split_design_doc(text: str) -> list[tuple[str, str]]:
         return [("Overview", text.strip())]
 
     preamble = text[: matches[0].start()].strip()
-    if preamble:
+    first_heading = matches[0].group(1).strip()
+    if preamble and first_heading.lower() != "overview":
         sections.append(("Overview", preamble))
 
     for index, match in enumerate(matches):
@@ -397,58 +612,107 @@ def _split_design_doc(text: str) -> list[tuple[str, str]]:
     return sections
 
 
-def _drift_prompt(sections: list[tuple[str, str]], release_summary_md: str) -> str:
+def _drift_prompt(
+    sections: list[tuple[str, str]],
+    release_summary_md: str,
+    json_reminder: bool = False,
+) -> str:
     payload = [{"heading": heading, "body": body} for heading, body in sections]
+    reminder = (
+        "\n\nIMPORTANT: Respond with valid JSON only. No markdown fences or commentary."
+        if json_reminder
+        else ""
+    )
     return (
-        "Compare design-doc sections against the release summary.\n"
-        "Respond with STRICT JSON only: a list of objects with keys "
-        '"heading", "status" (green|yellow|red), "reason", "evidence_commits" '
-        "(list of short SHAs).\n\n"
+        "Compare each design-doc section against the release summary.\n"
+        "Classify drift per section:\n"
+        "- green: no contradiction; changes are consistent with or unrelated to the section\n"
+        "- yellow: partial overlap, ambiguity, or minor gap needing human review\n"
+        "- red: release summary clearly contradicts the section (wrong feature, removed "
+        "capability, different technology, etc.)\n\n"
+        "Use green or red when clearly applicable. Reserve yellow for genuinely unclear cases.\n"
+        "Respond with STRICT JSON only using this schema:\n"
+        '{"sections": [{"heading": "<exact heading>", "status": "green|yellow|red", '
+        '"reason": "one sentence", "evidence_commits": ["shortsha"]}]}\n'
+        "Include one entry per design section. Use 7-character SHAs in evidence_commits.\n"
+        f"{reminder}\n\n"
         f"Design sections:\n{json.dumps(payload, indent=2)}\n\n"
         f"Release summary:\n{release_summary_md}"
     )
 
 
+def _normalize_drift_results(
+    parsed: Any,
+    sections: list[tuple[str, str]],
+) -> list[dict[str, Any]]:
+    if isinstance(parsed, dict):
+        if "sections" in parsed:
+            parsed = parsed["sections"]
+        elif "results" in parsed:
+            parsed = parsed["results"]
+    if not isinstance(parsed, list):
+        raise ValueError("expected a JSON list of drift results")
+
+    by_heading = {heading: body for heading, body in sections}
+    normalized: list[dict[str, Any]] = []
+    seen: set[str] = set()
+
+    for item in parsed:
+        if not isinstance(item, dict):
+            continue
+        heading = str(item.get("heading", "")).strip()
+        if not heading:
+            continue
+        status = str(item.get("status", "yellow")).lower()
+        evidence = item.get("evidence_commits", [])
+        if not isinstance(evidence, list):
+            evidence = [str(evidence)]
+        normalized.append(
+            {
+                "heading": heading,
+                "status": status if status in VALID_DRIFT_STATUSES else "yellow",
+                "reason": str(item.get("reason", "")),
+                "evidence_commits": [str(sha) for sha in evidence if str(sha)],
+            }
+        )
+        seen.add(heading)
+
+    for heading in by_heading:
+        if heading not in seen:
+            normalized.append(
+                {
+                    "heading": heading,
+                    "status": "yellow",
+                    "reason": "No classification returned for this section.",
+                    "evidence_commits": [],
+                }
+            )
+    return normalized
+
+
 def check_drift(design_doc_text: str, release_summary_md: str) -> list[dict[str, Any]]:
     """Classify each design-doc section against a release summary."""
     sections = _split_design_doc(design_doc_text)
-    client = _get_sync_client()
-
-    def _call() -> Any:
-        return client.messages.create(
-            model=MODEL,
+    attempts = [
+        _complete(
+            _drift_prompt(sections, release_summary_md, json_reminder=False),
+            HISTORIAN_SYSTEM,
             max_tokens=2048,
-            messages=[{"role": "user", "content": _drift_prompt(sections, release_summary_md)}],
-        )
+            json_mode=True,
+        ),
+        _complete(
+            _drift_prompt(sections, release_summary_md, json_reminder=True),
+            HISTORIAN_SYSTEM,
+            max_tokens=2048,
+            json_mode=True,
+        ),
+    ]
 
-    response = _call_sync_with_backoff(_call)
-    text = _extract_text(response)
-
-    for attempt_text in (text,):
+    for text in attempts:
         try:
-            parsed = _parse_json_response(attempt_text)
-            if isinstance(parsed, dict) and "sections" in parsed:
-                parsed = parsed["sections"]
-            if not isinstance(parsed, list):
-                raise ValueError("expected a JSON list")
-
-            normalized: list[dict[str, Any]] = []
-            for item in parsed:
-                status = str(item.get("status", "yellow")).lower()
-                evidence = item.get("evidence_commits", [])
-                if not isinstance(evidence, list):
-                    evidence = [str(evidence)]
-                normalized.append(
-                    {
-                        "heading": str(item.get("heading", "")),
-                        "status": status if status in VALID_DRIFT_STATUSES else "yellow",
-                        "reason": str(item.get("reason", "")),
-                        "evidence_commits": [str(sha) for sha in evidence],
-                    }
-                )
-            return normalized
+            return _normalize_drift_results(_parse_json_response(text), sections)
         except (json.JSONDecodeError, TypeError, ValueError):
-            pass
+            continue
 
     return [
         {
@@ -488,37 +752,21 @@ def generate_module_purpose(
     samples: dict[str, str],
 ) -> dict[str, Any]:
     """Ask the model to reverse-engineer module documentation from file samples."""
-    client = _get_sync_client()
+    prompt = _module_purpose_prompt(module_name, files, samples)
+    text = _complete(prompt, HISTORIAN_SYSTEM, max_tokens=1536, json_mode=True)
 
-    def _call() -> Any:
-        return client.messages.create(
-            model=MODEL,
-            max_tokens=1536,
-            messages=[
-                {
-                    "role": "user",
-                    "content": _module_purpose_prompt(module_name, files, samples),
-                }
-            ],
-        )
-
-    response = _call_sync_with_backoff(_call)
-    text = _extract_text(response)
-    for attempt in (text,):
-        try:
-            parsed = _parse_json_response(attempt)
-            key_files = parsed.get("key_files", files[:10])
-            if not isinstance(key_files, list):
-                key_files = [str(key_files)]
-            return {
-                "purpose": str(parsed.get("purpose", f"Module {module_name}.")),
-                "what_it_does": str(
-                    parsed.get("what_it_does", parsed.get("purpose", ""))
-                ),
-                "key_files": [str(path) for path in key_files],
-            }
-        except (json.JSONDecodeError, TypeError, ValueError):
-            pass
+    try:
+        parsed = _parse_json_response(text)
+        key_files = parsed.get("key_files", files[:10])
+        if not isinstance(key_files, list):
+            key_files = [str(key_files)]
+        return {
+            "purpose": str(parsed.get("purpose", f"Module {module_name}.")),
+            "what_it_does": str(parsed.get("what_it_does", parsed.get("purpose", ""))),
+            "key_files": [str(path) for path in key_files],
+        }
+    except (json.JSONDecodeError, TypeError, ValueError):
+        pass
 
     return {
         "purpose": f"The {module_name} module groups related source files.",

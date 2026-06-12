@@ -1,0 +1,36 @@
+{
+  "sha": "56aaf713f21c338f7566cf91a06990d61dd40443",
+  "headline": "Initial release of Historian, a CLI tool that generates documentation and release notes from a codebase's commit history",
+  "meaning": "This release introduces a tool that automates the process of generating documentation and release notes from a codebase's commit history. It uses AI to interpret the meaning of code changes and generates reports in markdown format. The tool provides features such as reading commit history, fact-checking design documents, bootstrapping documentation for undocumented repositories, and onboarding new contributors. This tool aims to simplify the process of maintaining up-to-date documentation and release notes, making it easier for developers to understand the history and evolution of a codebase.",
+  "change_type": "feature",
+  "risk": "medium",
+  "affected_areas": [
+    "historian",
+    "cli",
+    "ai",
+    "git_extractor",
+    "renderer",
+    "tests"
+  ],
+  "file_groups": {
+    "docs": [
+      "README.md"
+    ],
+    "other": [
+      ".env.example",
+      ".gitignore",
+      "pyproject.toml",
+      "src/historian/__init__.py",
+      "src/historian/ai.py",
+      "src/historian/cli.py",
+      "src/historian/config.py",
+      "src/historian/git_extractor.py",
+      "src/historian/renderer.py",
+      "tests/test_ai.py",
+      "tests/test_cli.py",
+      "tests/test_git_extractor.py",
+      "tests/test_renderer.py",
+      "tests/test_smoke.py"
+    ]
+  }
+}

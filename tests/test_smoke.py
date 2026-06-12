@@ -9,7 +9,7 @@ def test_help_shows_commands() -> None:
     runner = CliRunner()
     result = runner.invoke(main, ["--help"])
     assert result.exit_code == 0
-    for command in ("read", "fact-check", "onboard", "bootstrap"):
+    for command in ("read", "fact-check", "onboard", "bootstrap", "record"):
         assert command in result.output
 
 

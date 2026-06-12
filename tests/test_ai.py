@@ -1,20 +1,24 @@
-"""Tests for historian.ai with mocked Anthropic client."""
+"""Tests for historian.ai with mocked LLM providers."""
 
 from __future__ import annotations
 
 import json
 from datetime import datetime, timezone
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
 from historian.ai import (
-    CACHE_DIR,
+    DailyQuotaExceededError,
+    _complete,
+    _is_daily_quota_error,
     _parse_json_response,
+    _reset_clients_for_tests,
     _strip_json_fences,
+    check_drift,
     summarize_commit,
 )
+from historian.config import get_llm_max_concurrent, get_llm_model, get_llm_provider
 from historian.git_extractor import CommitRecord
 
 
@@ -30,35 +34,9 @@ def _commit(sha: str = "abc123def456", message: str = "Add login flow") -> Commi
     )
 
 
-class FakeTextBlock:
-    type = "text"
-
-    def __init__(self, text: str) -> None:
-        self.text = text
-
-
-class FakeMessages:
-    def __init__(self, responses: list[str]) -> None:
-        self.responses = responses
-        self.calls = 0
-
-    def create(self, **kwargs: object) -> SimpleNamespace:
-        text = self.responses[min(self.calls, len(self.responses) - 1)]
-        self.calls += 1
-        return SimpleNamespace(content=[FakeTextBlock(text)])
-
-
-class FakeClient:
-    def __init__(self, responses: list[str]) -> None:
-        self.messages = FakeMessages(responses)
-
-
 @pytest.fixture(autouse=True)
-def reset_client(monkeypatch: pytest.MonkeyPatch) -> None:
-    import historian.ai as ai
-
-    monkeypatch.setattr(ai, "_sync_client", None)
-    monkeypatch.setattr(ai, "_async_client", None)
+def reset_clients() -> None:
+    _reset_clients_for_tests()
 
 
 @pytest.fixture
@@ -80,8 +58,6 @@ def test_summarize_commit_retries_then_succeeds(
     monkeypatch: pytest.MonkeyPatch,
     isolated_cache: Path,
 ) -> None:
-    import historian.ai as ai
-
     valid = json.dumps(
         {
             "headline": "Add login flow",
@@ -91,14 +67,24 @@ def test_summarize_commit_retries_then_succeeds(
             "affected_areas": ["auth"],
         }
     )
-    client = FakeClient(["not-json", valid])
-    monkeypatch.setattr(ai, "_get_sync_client", lambda: client)
+    responses = ["not-json", valid]
+
+    def fake_complete(
+        prompt: str,
+        system: str = "",
+        max_tokens: int = 1024,
+        json_mode: bool = False,
+    ) -> str:
+        del prompt, system, max_tokens, json_mode
+        return responses.pop(0)
+
+    monkeypatch.setattr("historian.ai._complete", fake_complete)
 
     result = summarize_commit(_commit())
 
     assert result["headline"] == "Add login flow"
     assert result["change_type"] == "feature"
-    assert client.messages.calls == 2
+    assert len(responses) == 0
     assert (isolated_cache / "abc123def456.json").exists()
 
 
@@ -106,25 +92,22 @@ def test_summarize_commit_fallback_on_parse_failure(
     monkeypatch: pytest.MonkeyPatch,
     isolated_cache: Path,
 ) -> None:
-    import historian.ai as ai
-
-    client = FakeClient(["still-not-json", "also-not-json"])
-    monkeypatch.setattr(ai, "_get_sync_client", lambda: client)
+    monkeypatch.setattr(
+        "historian.ai._complete",
+        lambda prompt, system="", max_tokens=1024, json_mode=False: "still-not-json",
+    )
 
     result = summarize_commit(_commit(message="Fix checkout bug"))
 
     assert result["headline"] == "Fix checkout bug"
     assert result["change_type"] == "other"
     assert result["risk"] == "low"
-    assert client.messages.calls == 2
 
 
 def test_summarize_commit_cache_hit_skips_api(
     monkeypatch: pytest.MonkeyPatch,
     isolated_cache: Path,
 ) -> None:
-    import historian.ai as ai
-
     cached = {
         "sha": "abc123def456",
         "headline": "Cached headline",
@@ -137,10 +120,142 @@ def test_summarize_commit_cache_hit_skips_api(
     isolated_cache.mkdir(parents=True, exist_ok=True)
     (isolated_cache / "abc123def456.json").write_text(json.dumps(cached), encoding="utf-8")
 
-    client = FakeClient(['{"headline": "Should not be used"}'])
-    monkeypatch.setattr(ai, "_get_sync_client", lambda: client)
+    calls = 0
+
+    def fake_complete(
+        prompt: str,
+        system: str = "",
+        max_tokens: int = 1024,
+        json_mode: bool = False,
+    ) -> str:
+        del prompt, system, max_tokens, json_mode
+        nonlocal calls
+        calls += 1
+        return '{"headline": "Should not be used"}'
+
+    monkeypatch.setattr("historian.ai._complete", fake_complete)
 
     result = summarize_commit(_commit())
 
     assert result["headline"] == "Cached headline"
-    assert client.messages.calls == 0
+    assert calls == 0
+
+
+def test_complete_routes_to_anthropic(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LLM_PROVIDER", "anthropic")
+    called: dict[str, object] = {}
+
+    def fake_anthropic(
+        prompt: str,
+        system: str,
+        max_tokens: int,
+        json_mode: bool,
+    ) -> str:
+        called["provider"] = "anthropic"
+        called["json_mode"] = json_mode
+        return "anthropic-response"
+
+    monkeypatch.setattr("historian.ai._complete_anthropic_sync", fake_anthropic)
+    monkeypatch.setattr(
+        "historian.ai._complete_groq_sync",
+        lambda *args: (_ for _ in ()).throw(AssertionError("groq should not be called")),
+    )
+
+    assert _complete("hello", "system-msg", json_mode=True) == "anthropic-response"
+    assert called["provider"] == "anthropic"
+    assert called["json_mode"] is True
+
+
+def test_complete_routes_to_groq(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LLM_PROVIDER", "groq")
+    called: dict[str, object] = {}
+
+    def fake_groq(
+        prompt: str,
+        system: str,
+        max_tokens: int,
+        json_mode: bool,
+    ) -> str:
+        called["provider"] = "groq"
+        called["json_mode"] = json_mode
+        return "groq-response"
+
+    monkeypatch.setattr("historian.ai._complete_groq_sync", fake_groq)
+    monkeypatch.setattr(
+        "historian.ai._complete_anthropic_sync",
+        lambda *args: (_ for _ in ()).throw(AssertionError("anthropic should not be called")),
+    )
+
+    assert _complete("hello", "system-msg", json_mode=True) == "groq-response"
+    assert called["provider"] == "groq"
+    assert called["json_mode"] is True
+
+
+def test_llm_provider_defaults_to_anthropic(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("LLM_PROVIDER", raising=False)
+    assert get_llm_provider() == "anthropic"
+
+
+def test_llm_max_concurrent_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LLM_MAX_CONCURRENT", "2")
+    assert get_llm_max_concurrent() == 2
+
+
+def test_llm_model_override(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LLM_MODEL", "custom-model")
+    assert get_llm_model() == "custom-model"
+
+
+def test_is_daily_quota_error_detects_daily_limit() -> None:
+    exc = Exception("Rate limit reached: tokens per day exceeded for this project")
+    assert _is_daily_quota_error(exc) is True
+
+
+def test_daily_quota_error_message() -> None:
+    err = DailyQuotaExceededError(3)
+    assert "3 commit(s) already cached" in str(err)
+
+
+def test_complete_raises_daily_quota_without_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LLM_PROVIDER", "groq")
+
+    def fake_groq(*args: object, **kwargs: object) -> str:
+        raise Exception("tokens per day quota exceeded")
+
+    monkeypatch.setattr("historian.ai._complete_groq_sync", fake_groq)
+
+    with pytest.raises(DailyQuotaExceededError):
+        _complete("hello")
+
+
+def test_check_drift_parses_sections_wrapper(monkeypatch: pytest.MonkeyPatch) -> None:
+    design_doc = (
+        "# Functional Design Document\n\n## Overview\n\nHigh-level draft.\n\n"
+        "## src\n\nCore game logic.\n"
+    )
+    release_md = "# Release\n\nAdded round display buttons in commit 548323d."
+    response = json.dumps(
+        {
+            "sections": [
+                {
+                    "heading": "Overview",
+                    "status": "green",
+                    "reason": "Release changes do not contradict the overview.",
+                    "evidence_commits": [],
+                },
+                {
+                    "heading": "src",
+                    "status": "green",
+                    "reason": "Game UI changes align with the src module purpose.",
+                    "evidence_commits": ["548323d"],
+                },
+            ]
+        }
+    )
+
+    monkeypatch.setattr("historian.ai._complete", lambda *args, **kwargs: response)
+    results = check_drift(design_doc, release_md)
+
+    assert len(results) == 2
+    assert all(item["status"] == "green" for item in results)
+    assert results[1]["evidence_commits"] == ["548323d"]

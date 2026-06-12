@@ -6,7 +6,7 @@ Historian is a **historian for your codebase** — a CLI that reads git history,
 
 - Python 3.11+
 - Git
-- An [Anthropic API key](https://console.anthropic.com/) (`ANTHROPIC_API_KEY`)
+- An LLM API key — **Anthropic** ([console.anthropic.com](https://console.anthropic.com/)) or **Groq free tier** ([console.groq.com](https://console.groq.com))
 
 ## Install
 
@@ -16,9 +16,27 @@ cd historian
 python -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -e .
-cp .env.example .env                 # add ANTHROPIC_API_KEY=sk-ant-...
+cp .env.example .env
 historian --version
 ```
+
+### LLM provider (`.env`)
+
+**Anthropic (default):**
+```env
+LLM_PROVIDER=anthropic
+ANTHROPIC_API_KEY=sk-ant-...
+```
+
+**Groq free tier** (fast, OpenAI-compatible, no credit card):
+```env
+LLM_PROVIDER=groq
+GROQ_API_KEY=gsk_...
+LLM_MAX_CONCURRENT=2
+# LLM_MODEL=llama-3.3-70b-versatile   # optional override
+```
+
+Get a free Groq key at [console.groq.com](https://console.groq.com) → **API Keys**. Lower `LLM_MAX_CONCURRENT` to 1–2 on the free tier; the disk cache means each commit is only summarized once. If you hit the daily token ceiling mid-run, historian exits with a clear message and resumes free from cache the next day.
 
 ## Commands
 
@@ -122,6 +140,19 @@ Existing files are backed up to `docs/.backups/` before overwrite. Every generat
 ```bash
 pip install -e ".[dev]"
 pytest -v
+```
+
+## Automation (GitHub Actions)
+
+Copy `.github/workflows/` into your target repo (or keep them here if historian lives alongside application code).
+
+1. Add **`ANTHROPIC_API_KEY`** or **`GROQ_API_KEY`** under GitHub → Settings → Secrets and variables → Actions (set repo variable **`LLM_PROVIDER`** to `groq` or `anthropic` as needed).
+2. **`historian-release.yml`** — on every `v*` tag push: runs `historian read` + `historian fact-check` (drift reported but does not fail the job), then opens a PR titled `📜 Historian: docs for TAG` with everything under `docs/`.
+3. **`historian-commit.yml`** — when a PR merges: runs `historian record --sha <merge-commit>` to cache that commit's summary and push `.historian-cache/*.json` to the default branch.
+
+```bash
+# Manual equivalent of the merge workflow
+historian record --repo . --sha abc1234
 ```
 
 ## How it maps to the original requirements
