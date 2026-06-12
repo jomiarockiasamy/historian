@@ -475,26 +475,38 @@ async def _fetch_commit_summary_async(commit: CommitRecord) -> dict[str, Any]:
     return _fallback_summary(commit)
 
 
-def summarize_commit(commit: CommitRecord) -> dict[str, Any]:
+def _enrich_cached_summary(cached: dict[str, Any], commit: CommitRecord) -> dict[str, Any]:
+    if "date" not in cached:
+        return {**cached, "date": commit.date.strftime("%Y-%m-%d")}
+    return cached
+
+
+def summarize_commit(commit: CommitRecord, *, use_cache: bool = True) -> dict[str, Any]:
     """Summarize a single commit, using the on-disk cache when available."""
-    cached = _read_cache(commit.sha)
-    if cached is not None:
-        return cached
+    if use_cache:
+        cached = _read_cache(commit.sha)
+        if cached is not None:
+            return _enrich_cached_summary(cached, commit)
 
     summary = _fetch_commit_summary(commit)
     _write_cache(commit.sha, summary)
     return summary
 
 
-async def _summarize_commits_batch(commits: list[CommitRecord]) -> list[dict[str, Any]]:
+async def _summarize_commits_batch(
+    commits: list[CommitRecord],
+    *,
+    use_cache: bool = True,
+) -> list[dict[str, Any]]:
     semaphore = asyncio.Semaphore(get_llm_max_concurrent())
     results: list[dict[str, Any] | None] = [None] * len(commits)
 
     async def _one(index: int, commit: CommitRecord) -> None:
-        cached = _read_cache(commit.sha)
-        if cached is not None:
-            results[index] = cached
-            return
+        if use_cache:
+            cached = _read_cache(commit.sha)
+            if cached is not None:
+                results[index] = _enrich_cached_summary(cached, commit)
+                return
 
         async with semaphore:
             summary = await _fetch_commit_summary_async(commit)
@@ -505,11 +517,15 @@ async def _summarize_commits_batch(commits: list[CommitRecord]) -> list[dict[str
     return [result for result in results if result is not None]
 
 
-def summarize_commits(commits: list[CommitRecord]) -> list[dict[str, Any]]:
+def summarize_commits(
+    commits: list[CommitRecord],
+    *,
+    use_cache: bool = True,
+) -> list[dict[str, Any]]:
     """Summarize many commits with polite concurrency and disk caching."""
     if not commits:
         return []
-    return asyncio.run(_summarize_commits_batch(commits))
+    return asyncio.run(_summarize_commits_batch(commits, use_cache=use_cache))
 
 
 def _short_sha(sha: str) -> str:

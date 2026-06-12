@@ -25,7 +25,45 @@ def _safe_ref(ref: str) -> str:
 
 
 def _now_iso() -> str:
-    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")
+
+
+def _friendly_ref(ref: str) -> str:
+    cleaned = ref.strip()
+    if re.fullmatch(r"[0-9a-f]{40}", cleaned, flags=re.IGNORECASE):
+        return cleaned[:7]
+    if re.fullmatch(r"[0-9a-f]{7,8}", cleaned, flags=re.IGNORECASE):
+        return cleaned[:7]
+    return cleaned.replace("_", "~")
+
+
+def _chapter_summary(chapter_path: Path) -> tuple[str, str]:
+    """Return (title, one-line blurb) parsed from a chapter markdown file."""
+    if not chapter_path.exists():
+        return chapter_path.stem.replace("_", " "), ""
+
+    text = chapter_path.read_text(encoding="utf-8")
+    title = chapter_path.stem.replace("_", " ")
+    title_match = re.search(r"^#\s+(.+)$", text, flags=re.MULTILINE)
+    if title_match:
+        title = title_match.group(1).strip()
+
+    narrative_match = re.search(
+        r"^##\s+Narrative\s*\n+(.*?)(?:\n##\s+|\Z)",
+        text,
+        flags=re.MULTILINE | re.DOTALL,
+    )
+    blurb = ""
+    if narrative_match:
+        paragraph = " ".join(
+            line.strip()
+            for line in narrative_match.group(1).splitlines()
+            if line.strip()
+        )
+        if paragraph:
+            sentence_match = re.match(r"^(.+?[.!?])(?:\s|$)", paragraph)
+            blurb = sentence_match.group(1) if sentence_match else paragraph[:160].rstrip() + "…"
+    return title, blurb
 
 
 def _generation_comment(source: str) -> str:
@@ -139,11 +177,12 @@ def render_chapter(
     path = docs_dir / "chapters" / filename
 
     title, narrative = _parse_release_summary(release_summary_md)
+    chapter_title = f"Changes from {_friendly_ref(from_ref)} to {_friendly_ref(to_ref)}"
     generated_at = _now_iso()
     grouped = _group_commits_by_file_group(commit_summaries)
 
     lines = [
-        f"# {title}",
+        f"# {chapter_title}",
         "",
         f"_Generated: {generated_at}_",
         "",
@@ -378,8 +417,11 @@ def render_start_here(
     if chapter_paths:
         for chapter_path in chapter_paths[:3]:
             rel = chapter_path.relative_to(docs_dir)
-            title = chapter_path.stem.replace("_", " ")
-            lines.append(f"- [{title}]({rel.as_posix()})")
+            title, blurb = _chapter_summary(chapter_path)
+            if blurb:
+                lines.append(f"- [{title}]({rel.as_posix()}) — {blurb}")
+            else:
+                lines.append(f"- [{title}]({rel.as_posix()})")
     else:
         lines.append("- _(no chapters found — run `historian read`)_")
 

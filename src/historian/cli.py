@@ -247,6 +247,8 @@ def run_read_pipeline(
     to_ref: str,
     branch: str,
     output_dir: Path,
+    *,
+    use_cache: bool = True,
 ) -> tuple[Path, str, list[dict[str, Any]]]:
     """Extract, summarize, and render a release chapter."""
     _validate_api_key()
@@ -278,7 +280,7 @@ def run_read_pipeline(
             f"Summarizing {len(meaningful)} commit(s)...",
             total=None,
         )
-        commit_summaries = summarize_commits(meaningful)
+        commit_summaries = summarize_commits(meaningful, use_cache=use_cache)
         progress.update(summarize_task, description="Summaries complete")
 
         release_task = progress.add_task("Writing release narrative...", total=None)
@@ -384,19 +386,27 @@ def main() -> None:
     default=None,
     help="Output base directory (defaults to repo root).",
 )
+@click.option(
+    "--no-cache",
+    is_flag=True,
+    help="Re-summarize commits even when a cached summary exists.",
+)
 def read(
     repo_path: Path,
     from_ref: str | None,
     to_ref: str,
     branch: str,
     output_dir: Path | None,
+    no_cache: bool,
 ) -> None:
     """Extract, summarize, and render a release chapter between two refs."""
     try:
         repo = _validate_repo(repo_path)
         out = output_dir or repo
         start = from_ref or _default_from_ref(repo)
-        chapter_path, _, _ = run_read_pipeline(repo, start, to_ref, branch, out)
+        chapter_path, _, _ = run_read_pipeline(
+            repo, start, to_ref, branch, out, use_cache=not no_cache
+        )
         console.print(f"[green]Wrote chapter:[/green] {chapter_path.resolve()}")
     except SystemExit:
         raise
@@ -415,6 +425,11 @@ def read(
 @click.option("--to", "to_ref", default="HEAD", show_default=True)
 @click.option("--branch", default="HEAD", show_default=True)
 @click.option("--out", "output_dir", type=click.Path(path_type=Path), default=None)
+@click.option(
+    "--no-cache",
+    is_flag=True,
+    help="Re-summarize commits even when a cached summary exists.",
+)
 def fact_check(
     repo_path: Path,
     doc_path: Path,
@@ -422,6 +437,7 @@ def fact_check(
     to_ref: str,
     branch: str,
     output_dir: Path | None,
+    no_cache: bool,
 ) -> None:
     """Compare a design doc against recent changes and render a drift report."""
     try:
@@ -434,7 +450,9 @@ def fact_check(
             _fail(f"Design document not found: {resolved_doc}")
         design_doc_text = resolved_doc.read_text(encoding="utf-8")
 
-        _, release_summary_md, _ = run_read_pipeline(repo, start, to_ref, branch, out)
+        _, release_summary_md, _ = run_read_pipeline(
+            repo, start, to_ref, branch, out, use_cache=not no_cache
+        )
 
         with Progress(
             SpinnerColumn(),
@@ -562,7 +580,12 @@ def onboard(repo_path: Path) -> None:
     default=True,
     help="Git-commit the cache file after summarizing.",
 )
-def record(repo_path: Path, sha: str, commit: bool) -> None:
+@click.option(
+    "--no-cache",
+    is_flag=True,
+    help="Re-summarize even when a cached summary exists.",
+)
+def record(repo_path: Path, sha: str, commit: bool, no_cache: bool) -> None:
     """Summarize a single commit into the on-disk cache (for CI incremental updates)."""
     try:
         repo = _validate_repo(repo_path)
@@ -576,7 +599,7 @@ def record(repo_path: Path, sha: str, commit: bool) -> None:
         ) as progress:
             task = progress.add_task(f"Recording {sha}...", total=None)
             commit_record = extract_commit(str(repo), sha)
-            summary = summarize_commit(commit_record)
+            summary = summarize_commit(commit_record, use_cache=not no_cache)
             cache_file = repo / ".historian-cache" / f"{commit_record.sha}.json"
             progress.update(task, description="Summary cached")
 

@@ -85,7 +85,7 @@ def test_record_caches_commit(
         lambda _repo, _sha: commit,
     )
 
-    def _fake_summarize(_commit: CommitRecord) -> dict:
+    def _fake_summarize(_commit: CommitRecord, **kwargs: object) -> dict:
         cache_dir = tmp_path / ".historian-cache"
         cache_dir.mkdir(parents=True, exist_ok=True)
         summary = {

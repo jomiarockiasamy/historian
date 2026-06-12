@@ -141,6 +141,40 @@ def test_summarize_commit_cache_hit_skips_api(
     assert calls == 0
 
 
+def test_summarize_commit_no_cache_refetches(
+    monkeypatch: pytest.MonkeyPatch,
+    isolated_cache: Path,
+) -> None:
+    from typing import Any
+
+    commit = _commit()
+    isolated_cache.mkdir(parents=True, exist_ok=True)
+    (isolated_cache / f"{commit.sha}.json").write_text(
+        json.dumps({"headline": "Cached headline", "sha": commit.sha}),
+        encoding="utf-8",
+    )
+    calls = {"count": 0}
+
+    def fake_fetch(target: CommitRecord) -> dict[str, Any]:
+        calls["count"] += 1
+        assert target.sha == commit.sha
+        return {
+            "sha": commit.sha,
+            "date": "2024-01-01",
+            "headline": "Fresh headline",
+            "meaning": "Fresh meaning",
+            "change_type": "feature",
+            "risk": "low",
+            "affected_areas": [],
+            "file_groups": target.file_groups,
+        }
+
+    monkeypatch.setattr("historian.ai._fetch_commit_summary", fake_fetch)
+    result = summarize_commit(commit, use_cache=False)
+    assert calls["count"] == 1
+    assert result["headline"] == "Fresh headline"
+
+
 def test_complete_routes_to_anthropic(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("LLM_PROVIDER", "anthropic")
     called: dict[str, object] = {}

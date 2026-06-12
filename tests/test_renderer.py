@@ -66,7 +66,7 @@ def test_render_chapter_contains_required_sections(
     content = path.read_text(encoding="utf-8")
 
     assert path.name == "changes_v1.0.0_to_v1.1.0.md"
-    assert "# Checkout hardening release" in content
+    assert "# Changes from v1.0.0 to v1.1.0" in content
     assert "_Generated:" in content
     assert "## Narrative" in content
     assert "checkout validation" in content
@@ -140,7 +140,8 @@ def test_render_chapter_backs_up_existing_file(
     backups = list((tmp_path / "docs" / ".backups").glob("changes_v1.0.0_to_v1.1.0_*.md"))
     assert backups
     assert "old content" in backups[0].read_text(encoding="utf-8")
-    assert "Checkout hardening release" in chapter_path.read_text(encoding="utf-8")
+    assert "Changes from v1.0.0 to v1.1.0" in chapter_path.read_text(encoding="utf-8")
+    assert "checkout validation" in chapter_path.read_text(encoding="utf-8")
 
 
 def test_render_module_doc_contains_required_sections(tmp_path: Path) -> None:
