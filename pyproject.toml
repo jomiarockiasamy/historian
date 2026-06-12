@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "historian"
+version = "0.1.0"
+description = "Codebase Historian (Scribe) — CLI tool for codebase history and documentation"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "click==8.4.1",
+    "gitpython==3.1.50",
+    "anthropic==0.109.1",
+    "python-dotenv==1.2.2",
+    "rich==15.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=9.0.0",
+]
+
+[project.scripts]
+historian = "historian.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
