@@ -11,26 +11,60 @@ from typing import Any
 import click
 import git
 from rich.console import Console
+from rich.markdown import Markdown
 from rich.progress import Progress, SpinnerColumn, TextColumn
 
 from historian import __version__
+from historian.agent import detect_agent_context, run_agent
+from historian.agent_config import (
+    CONFIG_FILENAME,
+    AgentConfig,
+    MODE_DESCRIPTIONS,
+    config_template,
+    load_agent_config,
+)
+from historian.ask import ask_docs
 from historian.ai import (
     DailyQuotaExceededError,
+    append_author_answer,
     check_drift,
+    estimate_run_prompt_usage,
+    generate_commit_question,
     generate_module_purpose,
     set_cache_dir,
     summarize_commit,
     summarize_commits,
     summarize_release,
 )
-from historian.config import get_anthropic_api_key, get_groq_api_key, get_llm_provider
+from historian.config import get_anthropic_api_key, get_groq_api_key, get_llm_daily_token_budget, get_llm_provider
+from historian.digest import (
+    HealingCounts,
+    SlackWebhookError,
+    compose_digest,
+    format_slack_message,
+    post_slack_webhook,
+    resolve_webhook,
+    write_healing_counts,
+)
+from historian.estimate import estimate_use_case, load_module_summaries
+from historian.fdd_healing import apply_drift_healing
 from historian.git_extractor import extract_commit, extract_commits, list_tags, resolve_ref
+from historian.github_client import (
+    GitHubError,
+    detect_github_actions_pr,
+    format_scribe_pr_comment,
+    format_scribe_question_comment,
+    get_pr_context,
+    post_pr_comment,
+)
 from historian.renderer import (
     render_chapter,
     render_drift_report,
+    render_estimate,
     render_fdd,
     render_module_doc,
     render_start_here,
+    _safe_ref,
 )
 
 console = Console()
@@ -148,11 +182,107 @@ def _configure_repo_context(repo: Path) -> None:
     os.chdir(repo)
 
 
+def _confirm_token_budget(
+    commits: list[Any],
+    *,
+    use_cache: bool,
+    assume_yes: bool,
+) -> None:
+    budget = get_llm_daily_token_budget()
+    if budget is None:
+        return
+
+    usage = estimate_run_prompt_usage(commits, use_cache=use_cache)
+    if usage["tokens"] <= budget:
+        return
+
+    console.print(
+        f"[yellow]Estimated prompt size:[/yellow] ~{usage['tokens']:,} tokens "
+        f"({usage['chars']:,} chars from truncated diffs + messages)"
+    )
+    console.print(
+        f"[yellow]Commits in run:[/yellow] {usage['total_commits']} total, "
+        f"{usage['cached_in_run']} already cached, {usage['uncached']} need API calls"
+    )
+    console.print(f"[yellow]Budget (LLM_DAILY_TOKEN_BUDGET):[/yellow] {budget:,} tokens")
+
+    if assume_yes:
+        return
+    if not click.confirm("Proceed anyway?", default=False):
+        _fail("Aborted: estimated prompt size exceeds LLM_DAILY_TOKEN_BUDGET.")
+
+
+def _load_agent_config_or_fail(repo: Path) -> AgentConfig:
+    try:
+        return load_agent_config(repo)
+    except ValueError as exc:
+        _fail(str(exc))
+    raise AssertionError("unreachable")
+
+
+def _resolve_path_filters(
+    cli_filters: tuple[str, ...],
+    agent_config: AgentConfig,
+) -> list[str]:
+    if cli_filters:
+        return list(cli_filters)
+    return list(agent_config.paths)
+
+
 def _resolve_repo_path(path: Path, repo: Path) -> Path:
     """Resolve a user path relative to the target repo when not absolute."""
     if path.is_absolute():
         return path.resolve()
     return (repo / path).resolve()
+
+
+def _resolve_fdd_path(
+    cli_doc: Path | None,
+    agent_config: AgentConfig,
+    repo: Path,
+) -> Path:
+    if cli_doc is not None:
+        return _resolve_repo_path(cli_doc, repo)
+    return _resolve_repo_path(Path(agent_config.fdd), repo)
+
+
+def _resolve_pr_target(
+    pr_number: int | None,
+    repo_slug: str | None,
+) -> tuple[int | None, str | None]:
+    detected_slug, detected_pr = detect_github_actions_pr()
+    resolved_slug = repo_slug or detected_slug
+    resolved_pr = pr_number if pr_number is not None else detected_pr
+    return resolved_pr, resolved_slug
+
+
+def _record_release_summary(summary: dict[str, Any]) -> str:
+    headline = summary.get("headline", "Change")
+    meaning = summary.get("meaning", "")
+    return f"# Record\n\n## Narrative\n\n{headline}. {meaning}\n"
+
+
+def _drift_sections_for_record(
+    repo: Path,
+    agent_config: AgentConfig,
+    summary: dict[str, Any],
+) -> list[str]:
+    if agent_config.mode == "observer":
+        return []
+
+    fdd_path = _resolve_fdd_path(None, agent_config, repo)
+    if not fdd_path.exists():
+        return []
+
+    drift_results = check_drift(
+        fdd_path.read_text(encoding="utf-8"),
+        _record_release_summary(summary),
+    )
+    return [
+        str(item.get("heading", ""))
+        for item in drift_results
+        if str(item.get("status", "")).lower() == "red" and item.get("heading")
+    ]
 
 
 def _section_body(text: str, heading: str) -> str:
@@ -249,6 +379,8 @@ def run_read_pipeline(
     output_dir: Path,
     *,
     use_cache: bool = True,
+    path_filters: list[str] | None = None,
+    assume_yes: bool = False,
 ) -> tuple[Path, str, list[dict[str, Any]]]:
     """Extract, summarize, and render a release chapter."""
     _validate_api_key()
@@ -263,8 +395,20 @@ def run_read_pipeline(
         console=console,
     ) as progress:
         extract_task = progress.add_task("Extracting commits...", total=None)
-        commits = extract_commits(str(repo), from_ref, to_ref, branch)
+        commits = extract_commits(
+            str(repo),
+            from_ref,
+            to_ref,
+            branch,
+            path_filters=path_filters or None,
+        )
         progress.update(extract_task, description=f"Extracted {len(commits)} commits")
+
+        if path_filters:
+            progress.console.print(
+                f"[dim]Path filter(s): {', '.join(path_filters)} "
+                f"({len(commits)} commit(s) matched)[/dim]"
+            )
 
         meaningful = [commit for commit in commits if not commit.noise]
         skipped = len(commits) - len(meaningful)
@@ -274,7 +418,10 @@ def run_read_pipeline(
             )
 
         if not meaningful:
-            _fail(f"No meaningful commits found between {from_ref!r} and {to_ref!r}.")
+            filter_note = f" matching {path_filters!r}" if path_filters else ""
+            _fail(f"No meaningful commits found between {from_ref!r} and {to_ref!r}{filter_note}.")
+
+        _confirm_token_budget(meaningful, use_cache=use_cache, assume_yes=assume_yes)
 
         summarize_task = progress.add_task(
             f"Summarizing {len(meaningful)} commit(s)...",
@@ -391,6 +538,18 @@ def main() -> None:
     is_flag=True,
     help="Re-summarize commits even when a cached summary exists.",
 )
+@click.option(
+    "--path-filter",
+    "path_filters",
+    multiple=True,
+    help="Only include commits that touch files under this path prefix (repeatable).",
+)
+@click.option(
+    "--yes",
+    "assume_yes",
+    is_flag=True,
+    help="Skip token-budget confirmation prompt (for CI).",
+)
 def read(
     repo_path: Path,
     from_ref: str | None,
@@ -398,14 +557,25 @@ def read(
     branch: str,
     output_dir: Path | None,
     no_cache: bool,
+    path_filters: tuple[str, ...],
+    assume_yes: bool,
 ) -> None:
     """Extract, summarize, and render a release chapter between two refs."""
     try:
         repo = _validate_repo(repo_path)
+        agent_config = _load_agent_config_or_fail(repo)
         out = output_dir or repo
         start = from_ref or _default_from_ref(repo)
+        effective_filters = _resolve_path_filters(path_filters, agent_config)
         chapter_path, _, _ = run_read_pipeline(
-            repo, start, to_ref, branch, out, use_cache=not no_cache
+            repo,
+            start,
+            to_ref,
+            branch,
+            out,
+            use_cache=not no_cache,
+            path_filters=effective_filters,
+            assume_yes=assume_yes,
         )
         console.print(f"[green]Wrote chapter:[/green] {chapter_path.resolve()}")
     except SystemExit:
@@ -420,7 +590,13 @@ def read(
 
 @main.command("fact-check")
 @click.option("--repo", "repo_path", type=click.Path(path_type=Path), required=True)
-@click.option("--doc", "doc_path", type=click.Path(path_type=Path), required=True)
+@click.option(
+    "--doc",
+    "doc_path",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Design doc path (defaults to fdd from .historian.yml or docs/FDD.md).",
+)
 @click.option("--from", "from_ref", default=None)
 @click.option("--to", "to_ref", default="HEAD", show_default=True)
 @click.option("--branch", default="HEAD", show_default=True)
@@ -430,28 +606,51 @@ def read(
     is_flag=True,
     help="Re-summarize commits even when a cached summary exists.",
 )
+@click.option(
+    "--path-filter",
+    "path_filters",
+    multiple=True,
+    help="Only include commits that touch files under this path prefix (repeatable).",
+)
+@click.option(
+    "--yes",
+    "assume_yes",
+    is_flag=True,
+    help="Skip token-budget confirmation prompt (for CI).",
+)
 def fact_check(
     repo_path: Path,
-    doc_path: Path,
+    doc_path: Path | None,
     from_ref: str | None,
     to_ref: str,
     branch: str,
     output_dir: Path | None,
     no_cache: bool,
+    path_filters: tuple[str, ...],
+    assume_yes: bool,
 ) -> None:
     """Compare a design doc against recent changes and render a drift report."""
     try:
         repo = _validate_repo(repo_path)
+        agent_config = _load_agent_config_or_fail(repo)
         out = output_dir or repo
         start = from_ref or _default_from_ref(repo)
-        resolved_doc = _resolve_repo_path(doc_path, repo)
+        resolved_doc = _resolve_fdd_path(doc_path, agent_config, repo)
+        effective_filters = _resolve_path_filters(path_filters, agent_config)
 
         if not resolved_doc.exists():
             _fail(f"Design document not found: {resolved_doc}")
         design_doc_text = resolved_doc.read_text(encoding="utf-8")
 
         _, release_summary_md, _ = run_read_pipeline(
-            repo, start, to_ref, branch, out, use_cache=not no_cache
+            repo,
+            start,
+            to_ref,
+            branch,
+            out,
+            use_cache=not no_cache,
+            path_filters=effective_filters,
+            assume_yes=assume_yes,
         )
 
         with Progress(
@@ -463,11 +662,33 @@ def fact_check(
             drift_results = check_drift(design_doc_text, release_summary_md)
             progress.update(drift_task, description="Drift analysis complete")
 
+            heal_task = progress.add_task("Applying drift healing...", total=None)
+            healing_stats = apply_drift_healing(
+                agent_config.mode,
+                resolved_doc,
+                drift_results,
+                out,
+            )
+            progress.update(heal_task, description="Drift healing complete")
+
             report_task = progress.add_task("Rendering drift report...", total=None)
             report_path = render_drift_report(drift_results, out)
             progress.update(report_task, description="Drift report rendered")
+            write_healing_counts(
+                out,
+                HealingCounts(
+                    applied=healing_stats.applied,
+                    proposed=healing_stats.proposed,
+                    escalated=healing_stats.escalated,
+                ),
+            )
 
         console.print(f"[green]Wrote drift report:[/green] {report_path.resolve()}")
+        console.print(
+            f"Applied {healing_stats.applied} fixes, "
+            f"proposed {healing_stats.proposed}, "
+            f"escalated {healing_stats.escalated}."
+        )
 
         if any(item.get("status") == "red" for item in drift_results):
             stderr_console.print(
@@ -491,6 +712,7 @@ def bootstrap(repo_path: Path, output_dir: Path | None) -> None:
     """Reverse-engineer module docs and an FDD draft for repos with no documentation."""
     try:
         repo = _validate_repo(repo_path)
+        _load_agent_config_or_fail(repo)
         out = output_dir or repo
         _validate_api_key()
         _configure_repo_context(repo)
@@ -538,8 +760,11 @@ def onboard(repo_path: Path) -> None:
     """Build docs/START_HERE.md from the FDD, module list, and recent chapters."""
     try:
         repo = _validate_repo(repo_path)
+        agent_config = _load_agent_config_or_fail(repo)
         docs_dir = repo / "docs"
-        fdd_path = docs_dir / "FDD.md"
+        fdd_path = _resolve_repo_path(Path(agent_config.fdd), repo)
+        if not fdd_path.exists():
+            fdd_path = docs_dir / "FDD.md"
         modules_dir = docs_dir / "modules"
         chapters_dir = docs_dir / "chapters"
 
@@ -585,12 +810,36 @@ def onboard(repo_path: Path) -> None:
     is_flag=True,
     help="Re-summarize even when a cached summary exists.",
 )
-def record(repo_path: Path, sha: str, commit: bool, no_cache: bool) -> None:
+@click.option("--pr", "pr_number", type=int, default=None, help="Pull request number to comment on.")
+@click.option(
+    "--repo-slug",
+    default=None,
+    help="GitHub repo slug owner/name (auto-detected in GitHub Actions).",
+)
+def record(
+    repo_path: Path,
+    sha: str,
+    commit: bool,
+    no_cache: bool,
+    pr_number: int | None,
+    repo_slug: str | None,
+) -> None:
     """Summarize a single commit into the on-disk cache (for CI incremental updates)."""
     try:
         repo = _validate_repo(repo_path)
+        agent_config = _load_agent_config_or_fail(repo)
         _validate_api_key()
         _configure_repo_context(repo)
+
+        resolved_pr, resolved_slug = _resolve_pr_target(pr_number, repo_slug)
+        pr_context = None
+        if resolved_pr is not None:
+            if not resolved_slug:
+                _fail("PR number provided but repo slug is missing. Pass --repo-slug owner/name.")
+            try:
+                pr_context = get_pr_context(resolved_slug, resolved_pr)
+            except GitHubError as exc:
+                _fail(str(exc))
 
         with Progress(
             SpinnerColumn(),
@@ -599,7 +848,11 @@ def record(repo_path: Path, sha: str, commit: bool, no_cache: bool) -> None:
         ) as progress:
             task = progress.add_task(f"Recording {sha}...", total=None)
             commit_record = extract_commit(str(repo), sha)
-            summary = summarize_commit(commit_record, use_cache=not no_cache)
+            summary = summarize_commit(
+                commit_record,
+                use_cache=not no_cache,
+                pr_context=pr_context,
+            )
             cache_file = repo / ".historian-cache" / f"{commit_record.sha}.json"
             progress.update(task, description="Summary cached")
 
@@ -607,6 +860,37 @@ def record(repo_path: Path, sha: str, commit: bool, no_cache: bool) -> None:
             f"[green]Cached summary:[/green] {cache_file.resolve()} "
             f"({summary.get('headline', 'ok')})"
         )
+
+        if resolved_pr is not None:
+            drift_sections = _drift_sections_for_record(repo, agent_config, summary)
+            comment_body = format_scribe_pr_comment(summary, drift_sections=drift_sections)
+            try:
+                post_pr_comment(resolved_slug, resolved_pr, comment_body)
+            except GitHubError as exc:
+                _fail(str(exc))
+            console.print(
+                f"[green]Posted Scribe comment[/green] on {resolved_slug}#{resolved_pr}"
+            )
+
+            # TODO(G4+): harvest replies to Scribe question comments and store as author answers.
+            if (
+                str(summary.get("risk", "")).lower() == "high"
+                and str(summary.get("confidence", "")).lower() == "low"
+            ):
+                pr_author = str((pr_context or {}).get("author", "")).strip()
+                question = generate_commit_question(commit_record, summary)
+                question_body = format_scribe_question_comment(
+                    pr_author,
+                    question,
+                    commit_record.sha[:7],
+                )
+                try:
+                    post_pr_comment(resolved_slug, resolved_pr, question_body)
+                except GitHubError as exc:
+                    _fail(str(exc))
+                console.print(
+                    f"[green]Posted Scribe question[/green] on {resolved_slug}#{resolved_pr}"
+                )
 
         if commit:
             if not cache_file.exists():
@@ -637,6 +921,216 @@ def record(repo_path: Path, sha: str, commit: bool, no_cache: bool) -> None:
     except HistorianError as exc:
         _fail(str(exc))
     except Exception as exc:  # noqa: BLE001
+        _fail(str(exc))
+
+
+@main.command()
+@click.option("--repo", "repo_path", type=click.Path(path_type=Path), required=True)
+@click.option("--sha", required=True, help="Full or short commit SHA.")
+@click.option("--text", required=True, help="Author's answer about the change intent.")
+def answer(repo_path: Path, sha: str, text: str) -> None:
+    """Store an author answer on a cached commit summary."""
+    try:
+        repo = _validate_repo(repo_path)
+        _configure_repo_context(repo)
+        updated = append_author_answer(sha, text)
+        cache_file = repo / ".historian-cache" / f"{updated['sha']}.json"
+        console.print(f"[green]Stored author answer[/green] on {cache_file.resolve()}")
+    except ValueError as exc:
+        _fail(str(exc))
+    except SystemExit:
+        raise
+    except Exception as exc:  # noqa: BLE001 - CLI boundary
+        _fail(str(exc))
+
+
+@main.command()
+@click.option("--repo", "repo_path", type=click.Path(path_type=Path), required=True)
+@click.option(
+    "--webhook",
+    default=None,
+    help="Slack incoming webhook URL (falls back to SLACK_WEBHOOK_URL or .historian.yml).",
+)
+@click.option(
+    "--dry-run",
+    is_flag=True,
+    help="Print the digest message instead of posting to Slack.",
+)
+def digest(repo_path: Path, webhook: str | None, dry_run: bool) -> None:
+    """Post a Slack digest from the latest chapter and drift report."""
+    try:
+        repo = _validate_repo(repo_path)
+        agent_config = _load_agent_config_or_fail(repo)
+        content = compose_digest(repo)
+        message = format_slack_message(content)
+
+        if dry_run:
+            console.print(message)
+            return
+
+        webhook_url = resolve_webhook(
+            webhook,
+            agent_config.slack_webhook,
+            os.getenv("SLACK_WEBHOOK_URL"),
+        )
+        if not webhook_url:
+            _fail(
+                "No Slack webhook configured. Pass --webhook, set SLACK_WEBHOOK_URL, "
+                f"or add slack_webhook to {CONFIG_FILENAME}."
+            )
+
+        post_slack_webhook(webhook_url, message)
+        console.print("[green]Posted Slack digest.[/green]")
+    except SlackWebhookError as exc:
+        _fail(str(exc))
+    except SystemExit:
+        raise
+    except HistorianError as exc:
+        _fail(str(exc))
+    except Exception as exc:  # noqa: BLE001 - CLI boundary
+        _fail(str(exc))
+
+
+@main.command()
+@click.option("--repo", "repo_path", type=click.Path(path_type=Path), required=True)
+@click.argument("question")
+def ask(repo_path: Path, question: str) -> None:
+    """Answer a question using FDD, module docs, chapters, and cached summaries."""
+    try:
+        repo = _validate_repo(repo_path)
+        agent_config = _load_agent_config_or_fail(repo)
+        _validate_api_key()
+        _configure_repo_context(repo)
+        fdd_path = _resolve_fdd_path(None, agent_config, repo)
+
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            console=console,
+        ) as progress:
+            progress.add_task("Assembling documentation context...", total=None)
+            answer_text = ask_docs(question, repo, fdd_path=fdd_path)
+
+        console.print()
+        console.print(Markdown(answer_text))
+        console.print()
+    except SystemExit:
+        raise
+    except DailyQuotaExceededError as exc:
+        _fail(str(exc))
+    except HistorianError as exc:
+        _fail(str(exc))
+    except Exception as exc:  # noqa: BLE001 - CLI boundary
+        _fail(str(exc))
+
+
+@main.command()
+@click.option("--repo", "repo_path", type=click.Path(path_type=Path), required=True)
+@click.option("--use-case", "use_case", required=True, help="Proposed feature or change to estimate.")
+@click.option(
+    "--doc",
+    "doc_path",
+    type=click.Path(path_type=Path),
+    default=None,
+    help="Design doc path (defaults to fdd from .historian.yml or docs/FDD.md).",
+)
+def estimate(repo_path: Path, use_case: str, doc_path: Path | None) -> None:
+    """Estimate which modules and FDD sections a use case would affect."""
+    try:
+        repo = _validate_repo(repo_path)
+        agent_config = _load_agent_config_or_fail(repo)
+        resolved_doc = _resolve_fdd_path(doc_path, agent_config, repo)
+
+        if not resolved_doc.exists():
+            _fail(
+                f"Design document not found: {resolved_doc}. "
+                "Run `historian bootstrap --repo .` first."
+            )
+
+        _validate_api_key()
+        fdd_text = resolved_doc.read_text(encoding="utf-8")
+        modules = load_module_summaries(repo)
+        slug = _safe_ref(use_case)[:80].strip("_") or "use_case"
+
+        with Progress(
+            SpinnerColumn(),
+            TextColumn("[progress.description]{task.description}"),
+            console=console,
+        ) as progress:
+            progress.add_task("Estimating impact...", total=None)
+            result = estimate_use_case(use_case, fdd_text, modules)
+            output_path = render_estimate(use_case, result, repo, slug=slug)
+
+        console.print(f"[green]Wrote estimate:[/green] {output_path.resolve()}")
+    except SystemExit:
+        raise
+    except DailyQuotaExceededError as exc:
+        _fail(str(exc))
+    except HistorianError as exc:
+        _fail(str(exc))
+    except Exception as exc:  # noqa: BLE001 - CLI boundary
+        _fail(str(exc))
+
+
+@main.command()
+@click.option("--repo", "repo_path", type=click.Path(path_type=Path), required=True)
+def agent(repo_path: Path) -> None:
+    """Run the full historian loop for CI context, or print local status."""
+    try:
+        repo = _validate_repo(repo_path)
+        agent_config = _load_agent_config_or_fail(repo)
+        context = detect_agent_context()
+        if context.ci_mode.value != "local":
+            _validate_api_key()
+        run_agent(repo, agent_config, context)
+    except subprocess.CalledProcessError as exc:
+        _fail(f"Git command failed (exit {exc.returncode}).")
+    except GitHubError as exc:
+        _fail(str(exc))
+    except SlackWebhookError as exc:
+        _fail(str(exc))
+    except ValueError as exc:
+        _fail(str(exc))
+    except SystemExit:
+        raise
+    except DailyQuotaExceededError as exc:
+        _fail(str(exc))
+    except HistorianError as exc:
+        _fail(str(exc))
+    except Exception as exc:  # noqa: BLE001 - CLI boundary
+        _fail(str(exc))
+
+
+@main.command()
+@click.option("--repo", "repo_path", type=click.Path(path_type=Path), required=True)
+@click.option(
+    "--force",
+    is_flag=True,
+    help="Overwrite an existing .historian.yml.",
+)
+def init(repo_path: Path, force: bool) -> None:
+    """Write a commented .historian.yml agent-config template into the repo."""
+    try:
+        repo = _validate_repo(repo_path)
+        config_path = repo / ".historian.yml"
+
+        if config_path.exists() and not force:
+            _fail(
+                f"{config_path} already exists. Use --force to overwrite, "
+                "or edit the file in place."
+            )
+
+        config_path.write_text(config_template(), encoding="utf-8")
+        console.print(f"[green]Wrote agent config:[/green] {config_path.resolve()}")
+        console.print("")
+        console.print("[bold]Autonomy modes[/bold]")
+        for mode, description in MODE_DESCRIPTIONS.items():
+            console.print(f"  [cyan]{mode}[/cyan] — {description}")
+    except SystemExit:
+        raise
+    except HistorianError as exc:
+        _fail(str(exc))
+    except Exception as exc:  # noqa: BLE001 - CLI boundary
         _fail(str(exc))
 
 

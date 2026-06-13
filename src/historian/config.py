@@ -40,3 +40,17 @@ def get_llm_max_concurrent() -> int:
         return max(1, int(raw))
     except ValueError:
         return 5
+
+
+def get_llm_daily_token_budget() -> int | None:
+    """Return daily token budget guard, or None when disabled (default off)."""
+    raw = os.getenv("LLM_DAILY_TOKEN_BUDGET", "").strip()
+    if not raw:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        return None
+    if value <= 0:
+        return None
+    return value

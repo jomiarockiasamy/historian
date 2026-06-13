@@ -221,3 +221,5 @@ def test_render_drift_report_sorts_red_first_and_renders_table(tmp_path: Path) -
     payments_index = content.index("Payments")
     caching_index = content.index("Caching")
     assert auth_index < payments_index < caching_index
+    assert "## Needs human decision" in content
+    assert "⚠️ Needs human decision — Auth flow" in content

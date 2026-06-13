@@ -146,11 +146,14 @@ pytest -v
 
 Copy `.github/workflows/` into your target repo (or keep them here if historian lives alongside application code).
 
-1. Add **`ANTHROPIC_API_KEY`** or **`GROQ_API_KEY`** under GitHub → Settings → Secrets and variables → Actions (set repo variable **`LLM_PROVIDER`** to `groq` or `anthropic` as needed).
-2. **`historian-release.yml`** — on every `v*` tag push: runs `historian read` + `historian fact-check` (drift reported but does not fail the job), then opens a PR titled `📜 Historian: docs for TAG` with everything under `docs/`.
-3. **`historian-commit.yml`** — when a PR merges: runs `historian record --sha <merge-commit>` to cache that commit's summary and push `.historian-cache/*.json` to the default branch.
+1. Add **`ANTHROPIC_API_KEY`** or **`GROQ_API_KEY`** under GitHub → Settings → Secrets and variables → Actions (set repo variable **`LLM_PROVIDER`** to `groq` or `anthropic` as needed). Optionally add **`SLACK_WEBHOOK_URL`** for release digests.
+2. **`historian-release.yml`** — on every `v*` tag push: runs **`historian agent --repo .`**, which reads the previous tag → tag, fact-checks with mode-appropriate FDD healing, posts a Slack digest when a webhook is configured, then opens a PR titled `📜 Historian: docs for TAG` with everything under `docs/`.
+3. **`historian-commit.yml`** — when a PR merges: runs **`historian agent --repo .`**, which records the merge commit, posts Scribe PR comments (and a follow-up question when risk is high and confidence is low), then pushes `.historian-cache/*.json` to the default branch.
 
 ```bash
+# Local status (mode, last chapter, drift, cache, unanswered questions)
+historian agent --repo .
+
 # Manual equivalent of the merge workflow
 historian record --repo . --sha abc1234
 ```

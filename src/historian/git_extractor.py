@@ -210,11 +210,33 @@ def extract_commit(repo_path: str, sha: str) -> CommitRecord:
     return _commit_to_record(repo, commit)
 
 
+def commit_touches_path_filter(
+    files_changed: list[str],
+    path_filters: list[str],
+) -> bool:
+    """Return True if any changed file is under one of the path prefixes."""
+    if not path_filters:
+        return True
+
+    normalized_paths = [path.replace("\\", "/") for path in files_changed]
+    for raw_prefix in path_filters:
+        prefix = raw_prefix.replace("\\", "/").strip()
+        if not prefix:
+            continue
+        if not prefix.endswith("/"):
+            prefix = f"{prefix}/"
+        for path in normalized_paths:
+            if path == prefix.rstrip("/") or path.startswith(prefix):
+                return True
+    return False
+
+
 def extract_commits(
     repo_path: str,
     from_ref: str,
     to_ref: str,
     branch: str = "HEAD",
+    path_filters: list[str] | None = None,
 ) -> list[CommitRecord]:
     """Return commits in from_ref..to_ref range, oldest first, with per-commit diffs."""
     repo = _open_repo(repo_path)
@@ -222,13 +244,20 @@ def extract_commits(
     to_sha = resolve_ref(repo_path, to_ref, branch)
 
     if from_sha == to_sha:
-        commit = repo.commit(to_sha)
-        return [_commit_to_record(repo, commit)]
+        records = [_commit_to_record(repo, repo.commit(to_sha))]
+    else:
+        commits = list(repo.iter_commits(f"{from_sha}..{to_sha}"))
+        commits.reverse()
+        records = [_commit_to_record(repo, commit) for commit in commits]
 
-    commits = list(repo.iter_commits(f"{from_sha}..{to_sha}"))
-    commits.reverse()
+    if path_filters:
+        records = [
+            record
+            for record in records
+            if commit_touches_path_filter(record.files_changed, path_filters)
+        ]
 
-    return [_commit_to_record(repo, commit) for commit in commits]
+    return records
 
 
 def list_tags(repo_path: str) -> list[str]:

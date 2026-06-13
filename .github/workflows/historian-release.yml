@@ -25,7 +25,7 @@ jobs:
 
       - name: Install historian
         env:
-          HISTORIAN_INSTALL_URL: ${{ vars.HISTORIAN_INSTALL_URL || 'git+https://github.com/jomiangel/historian.git@main' }}
+          HISTORIAN_INSTALL_URL: ${{ vars.HISTORIAN_INSTALL_URL || 'git+https://github.com/jomiarockiasamy/historian.git@main' }}
         run: pip install "${HISTORIAN_INSTALL_URL}"
 
       - name: Resolve previous tag
@@ -42,21 +42,14 @@ jobs:
           fi
           echo "Documenting ${PREV}..${TAG}"
 
-      - name: Generate release docs
+      - name: Run historian agent
         env:
           LLM_PROVIDER: ${{ vars.LLM_PROVIDER || 'groq' }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           LLM_MAX_CONCURRENT: ${{ vars.LLM_MAX_CONCURRENT || '2' }}
-        run: |
-          TAG="${{ steps.tags.outputs.tag }}"
-          PREV="${{ steps.tags.outputs.prev }}"
-          historian read --repo . --from "${PREV}" --to "${TAG}"
-          if [ -f docs/FDD.md ]; then
-            historian fact-check --repo . --doc docs/FDD.md --from "${PREV}" --to "${TAG}" || true
-          else
-            echo "No docs/FDD.md — skipping drift check."
-          fi
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+        run: historian agent --repo .
 
       - name: Open docs pull request
         uses: peter-evans/create-pull-request@v7
@@ -74,5 +67,6 @@ jobs:
 
             - Release chapter under `docs/chapters/`
             - Drift report at `docs/drift_report.md` (when `docs/FDD.md` exists)
+            - FDD fixes and yellow proposals under `docs/proposals/` (when agent mode allows)
           add-paths: |
             docs/

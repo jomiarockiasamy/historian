@@ -142,3 +142,86 @@ def test_resolve_repo_path_relative_to_repo(tmp_path: Path) -> None:
 
     resolved = _resolve_repo_path(Path("docs/FDD.md"), repo)
     assert resolved == doc.resolve()
+
+
+def test_read_aborts_when_token_budget_exceeded(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _init_repo(tmp_path)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setenv("LLM_DAILY_TOKEN_BUDGET", "1")
+
+    monkeypatch.setattr(
+        "historian.cli.extract_commits",
+        lambda *_args, **_kwargs: [
+            __import__("historian.git_extractor", fromlist=["CommitRecord"]).CommitRecord(
+                sha="c" * 40,
+                author="Test <t@e.com>",
+                date=__import__("datetime").datetime.now(__import__("datetime").timezone.utc),
+                message="Big change",
+                files_changed=["src/App.java"],
+                diff_text="x" * 5000,
+                file_groups={"java": ["src/App.java"]},
+                noise=False,
+            )
+        ],
+    )
+    monkeypatch.setattr("historian.cli.click.confirm", lambda *args, **kwargs: False)
+
+    runner = CliRunner()
+    result = runner.invoke(
+        main,
+        ["read", "--repo", str(repo.working_dir), "--from", "HEAD", "--to", "HEAD"],
+    )
+    assert result.exit_code == 1
+    assert "LLM_DAILY_TOKEN_BUDGET" in result.output
+
+
+def test_read_skips_token_prompt_with_yes_flag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = _init_repo(tmp_path)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+    monkeypatch.setenv("LLM_DAILY_TOKEN_BUDGET", "1")
+
+    monkeypatch.setattr(
+        "historian.cli.extract_commits",
+        lambda *_args, **_kwargs: [
+            __import__("historian.git_extractor", fromlist=["CommitRecord"]).CommitRecord(
+                sha="d" * 40,
+                author="Test <t@e.com>",
+                date=__import__("datetime").datetime.now(__import__("datetime").timezone.utc),
+                message="Big change",
+                files_changed=["src/App.java"],
+                diff_text="x" * 5000,
+                file_groups={"java": ["src/App.java"]},
+                noise=False,
+            )
+        ],
+    )
+    monkeypatch.setattr(
+        "historian.cli.run_read_pipeline",
+        lambda *args, **kwargs: (
+            tmp_path / "docs" / "chapters" / "changes.md",
+            "# Release",
+            [],
+        ),
+    )
+
+    runner = CliRunner()
+    result = runner.invoke(
+        main,
+        [
+            "read",
+            "--repo",
+            str(repo.working_dir),
+            "--from",
+            "HEAD",
+            "--to",
+            "HEAD",
+            "--yes",
+        ],
+    )
+    assert result.exit_code == 0

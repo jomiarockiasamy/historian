@@ -10,15 +10,18 @@ import pytest
 
 from historian.ai import (
     DailyQuotaExceededError,
+    _commit_prompt,
     _complete,
     _is_daily_quota_error,
     _parse_json_response,
     _reset_clients_for_tests,
     _strip_json_fences,
     check_drift,
+    estimate_commit_prompt_chars,
+    estimate_run_prompt_usage,
     summarize_commit,
 )
-from historian.config import get_llm_max_concurrent, get_llm_model, get_llm_provider
+from historian.config import get_llm_daily_token_budget, get_llm_max_concurrent, get_llm_model, get_llm_provider
 from historian.git_extractor import CommitRecord
 
 
@@ -155,7 +158,7 @@ def test_summarize_commit_no_cache_refetches(
     )
     calls = {"count": 0}
 
-    def fake_fetch(target: CommitRecord) -> dict[str, Any]:
+    def fake_fetch(target: CommitRecord, *, pr_context: dict[str, Any] | None = None) -> dict[str, Any]:
         calls["count"] += 1
         assert target.sha == commit.sha
         return {
@@ -276,12 +279,14 @@ def test_check_drift_parses_sections_wrapper(monkeypatch: pytest.MonkeyPatch) ->
                     "status": "green",
                     "reason": "Release changes do not contradict the overview.",
                     "evidence_commits": [],
+                    "proposed_text": "Updated overview paragraph.",
                 },
                 {
                     "heading": "src",
                     "status": "green",
                     "reason": "Game UI changes align with the src module purpose.",
                     "evidence_commits": ["548323d"],
+                    "proposed_text": "",
                 },
             ]
         }
@@ -292,4 +297,89 @@ def test_check_drift_parses_sections_wrapper(monkeypatch: pytest.MonkeyPatch) ->
 
     assert len(results) == 2
     assert all(item["status"] == "green" for item in results)
+    assert results[0]["proposed_text"] == "Updated overview paragraph."
     assert results[1]["evidence_commits"] == ["548323d"]
+
+
+def test_commit_prompt_includes_jsp_and_config_context() -> None:
+    commit = CommitRecord(
+        sha="abc123def456",
+        author="Test <test@example.com>",
+        date=datetime(2024, 1, 1, tzinfo=timezone.utc),
+        message="fix",
+        files_changed=["pages/home.jsp", "config/app.yml"],
+        diff_text="+change",
+        file_groups={"jsp": ["pages/home.jsp"], "config": ["config/app.yml"]},
+    )
+
+    prompt = _commit_prompt(commit)
+
+    assert "server-rendered UI pages" in prompt
+    assert "deployment/runtime behavior" in prompt
+    assert '"jsp"' in prompt
+
+
+def test_commit_prompt_includes_pr_context() -> None:
+    commit = CommitRecord(
+        sha="abc123def456",
+        author="Test <test@example.com>",
+        date=datetime(2024, 1, 1, tzinfo=timezone.utc),
+        message="fix",
+        files_changed=["src/App.java"],
+        diff_text="+change",
+        file_groups={"java": ["src/App.java"]},
+    )
+    pr_context = {
+        "title": "Improve checkout",
+        "description": "Business wants fewer cart abandonments.",
+        "review_comments": ["Please cover the refund edge case."],
+    }
+
+    prompt = _commit_prompt(commit, pr_context=pr_context)
+
+    assert "Improve checkout" in prompt
+    assert "fewer cart abandonments" in prompt
+    assert "refund edge case" in prompt
+
+
+def test_estimate_commit_prompt_chars_includes_diff() -> None:
+    commit = _commit("sha1234567890123456789012345678901234567890")
+    commit.diff_text = "x" * 1000
+    assert estimate_commit_prompt_chars(commit) >= 1000
+
+
+def test_estimate_run_prompt_usage_counts_cached(
+    isolated_cache: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import historian.ai as ai
+
+    commits = [
+        _commit("a" * 40),
+        _commit("b" * 40),
+    ]
+    commits[0].diff_text = "d" * 400
+    commits[1].diff_text = "e" * 600
+
+    isolated_cache.mkdir(parents=True, exist_ok=True)
+    (isolated_cache / f"{commits[0].sha}.json").write_text(
+        json.dumps({"headline": "cached"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(ai, "CACHE_DIR", isolated_cache)
+
+    usage = estimate_run_prompt_usage(commits, use_cache=True)
+
+    assert usage["total_commits"] == 2
+    assert usage["cached_in_run"] == 1
+    assert usage["uncached"] == 1
+    assert usage["chars"] > 600
+
+
+def test_llm_daily_token_budget_defaults_off(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("LLM_DAILY_TOKEN_BUDGET", raising=False)
+    assert get_llm_daily_token_budget() is None
+    monkeypatch.setenv("LLM_DAILY_TOKEN_BUDGET", "0")
+    assert get_llm_daily_token_budget() is None
+    monkeypatch.setenv("LLM_DAILY_TOKEN_BUDGET", "50000")
+    assert get_llm_daily_token_budget() == 50000

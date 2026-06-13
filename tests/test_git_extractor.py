@@ -10,6 +10,7 @@ import pytest
 
 from historian.git_extractor import (
     CommitRecord,
+    commit_touches_path_filter,
     extract_commit,
     extract_commits,
     group_files,
@@ -221,3 +222,34 @@ def test_extract_commit_by_sha(sample_repo):
 
     assert record.sha == head_sha
     assert record.message
+
+
+def test_commit_touches_path_filter_matches_prefixes():
+    files = ["src/main/App.java", "docs/readme.md", "web/index.js"]
+
+    assert commit_touches_path_filter(files, ["src/main/"]) is True
+    assert commit_touches_path_filter(files, ["src/"]) is True
+    assert commit_touches_path_filter(files, ["web/"]) is True
+    assert commit_touches_path_filter(files, ["src/main"]) is True
+    assert commit_touches_path_filter(files, ["config/"]) is False
+    assert commit_touches_path_filter(files, []) is True
+
+
+def test_extract_commits_path_filter_limits_to_matching_commits(sample_repo):
+    repo_path = str(sample_repo.working_dir)
+
+    all_commits = extract_commits(repo_path, "v0.1.0", "HEAD")
+    src_commits = extract_commits(repo_path, "v0.1.0", "HEAD", path_filters=["src/"])
+
+    assert len(all_commits) == 2
+    assert len(src_commits) == 1
+    assert src_commits[0].message == "Add frontend code"
+    assert any(path.startswith("src/") for path in src_commits[0].files_changed)
+
+
+def test_extract_commits_path_filter_can_return_empty(sample_repo):
+    repo_path = str(sample_repo.working_dir)
+
+    commits = extract_commits(repo_path, "v0.1.0", "HEAD", path_filters=["pages/"])
+
+    assert commits == []

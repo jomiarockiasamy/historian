@@ -6,6 +6,7 @@ on:
 
 permissions:
   contents: write
+  pull-requests: write
 
 jobs:
   record-merge-commit:
@@ -25,7 +26,7 @@ jobs:
 
       - name: Install historian
         env:
-          HISTORIAN_INSTALL_URL: ${{ vars.HISTORIAN_INSTALL_URL || 'git+https://github.com/jomiangel/historian.git@main' }}
+          HISTORIAN_INSTALL_URL: ${{ vars.HISTORIAN_INSTALL_URL || 'git+https://github.com/jomiarockiasamy/historian.git@main' }}
         run: pip install "${HISTORIAN_INSTALL_URL}"
 
       - name: Configure git
@@ -33,15 +34,14 @@ jobs:
           git config user.name "historian[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
-      - name: Record merge commit summary
+      - name: Run historian agent
         env:
           LLM_PROVIDER: ${{ vars.LLM_PROVIDER || 'groq' }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           LLM_MAX_CONCURRENT: ${{ vars.LLM_MAX_CONCURRENT || '2' }}
-        run: |
-          SHA="${{ github.event.pull_request.merge_commit_sha }}"
-          historian record --repo . --sha "${SHA}"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: historian agent --repo .
 
       - name: Push cache update
         run: git push

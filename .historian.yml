@@ -1,0 +1,21 @@
+# Historian agent configuration
+# https://github.com/jomiarockiasamy/historian
+
+# Autonomy mode:
+#   observer  — report only, never edits docs
+#   editor    — auto-fix green drift, propose yellow, escalate red
+#   librarian — maintain the whole doc tree; humans review weekly digests
+mode: observer
+
+# Default path prefixes for read / fact-check (--path-filter overrides)
+paths: []
+# Example:
+# paths:
+#   - src/main/
+#   - src/main/webapp/
+
+# Default design doc for fact-check (--doc overrides)
+fdd: docs/FDD.md
+
+# Optional Slack incoming webhook for weekly digests (Phase 7)
+slack_webhook: ""

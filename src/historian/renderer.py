@@ -20,6 +20,21 @@ def _short_sha(sha: str) -> str:
     return sha[:7]
 
 
+def _author_note_line(summary: dict[str, Any]) -> str | None:
+    answer = str(summary.get("author_answer", "") or "").strip()
+    if not answer:
+        return None
+    return f"  _Author notes: {answer}_"
+
+
+def _commit_bullet(summary: dict[str, Any]) -> list[str]:
+    lines = [f"- `{_short_sha(str(summary.get('sha', '')))}` {summary.get('headline', 'Change')}"]
+    note = _author_note_line(summary)
+    if note:
+        lines.append(note)
+    return lines
+
+
 def _safe_ref(ref: str) -> str:
     return re.sub(r"[^\w.\-]+", "_", ref.strip())
 
@@ -206,6 +221,17 @@ def render_chapter(
             )
         )
 
+    author_notes = [
+        summary for summary in commit_summaries if str(summary.get("author_answer", "") or "").strip()
+    ]
+    if author_notes:
+        lines.extend(["", "### Author notes", ""])
+        for summary in author_notes:
+            lines.append(
+                f"- `{_short_sha(str(summary.get('sha', '')))}` "
+                f"{str(summary.get('author_answer', '')).strip()}"
+            )
+
     lines.append("")
     for group_key, group_title in GROUP_LABELS.items():
         entries = grouped.get(group_key, [])
@@ -218,7 +244,7 @@ def render_chapter(
             if sha in seen:
                 continue
             seen.add(sha)
-            lines.append(f"- `{_short_sha(sha)}` {summary.get('headline', 'Change')}")
+            lines.extend(_commit_bullet(summary))
         lines.append("")
 
     lines.extend(["## Ask the historian", ""])
@@ -331,6 +357,28 @@ def render_drift_report(
         heading = str(item.get("heading", "")).replace("|", "\\|")
         lines.append(f"| {heading} | {emoji} | {reason} | {evidence_text} |")
 
+    red_items = [
+        item for item in sorted_results if str(item.get("status", "yellow")).lower() == "red"
+    ]
+    if red_items:
+        lines.extend(["", "## Needs human decision", ""])
+        for item in red_items:
+            heading = str(item.get("heading", ""))
+            reason = str(item.get("reason", ""))
+            evidence = item.get("evidence_commits", [])
+            if isinstance(evidence, list):
+                evidence_text = ", ".join(f"`{sha}`" for sha in evidence) if evidence else "—"
+            else:
+                evidence_text = str(evidence)
+            lines.extend(
+                [
+                    f"> **⚠️ Needs human decision — {heading}**",
+                    f"> {reason}",
+                    f"> Evidence commits: {evidence_text}",
+                    "",
+                ]
+            )
+
     lines.extend(["", _generation_comment("drift-check")])
     _write_markdown(path, "\n".join(lines).strip() + "\n", backups_root)
     return path
@@ -426,5 +474,93 @@ def render_start_here(
         lines.append("- _(no chapters found — run `historian read`)_")
 
     lines.extend(["", _generation_comment("onboard")])
+    _write_markdown(path, "\n".join(lines).strip() + "\n", backups_root)
+    return path
+
+
+def render_estimate(
+    use_case: str,
+    estimate: dict[str, Any],
+    output_dir: str | Path,
+    *,
+    slug: str,
+) -> Path:
+    """Write a forward-direction estimate under docs/estimates/."""
+    base = Path(output_dir)
+    docs_dir = base / "docs"
+    backups_root = docs_dir / ".backups"
+    path = docs_dir / "estimates" / f"estimate_{slug}.md"
+
+    lines = [
+        "# Impact estimate",
+        "",
+        f"_Generated: {_now_iso()}_",
+        "",
+        "## Use case",
+        "",
+        use_case.strip(),
+        "",
+        "## Module impact",
+        "",
+        "| Module | Why | Confidence |",
+        "| --- | --- | --- |",
+    ]
+
+    modules = estimate.get("affected_modules", [])
+    if isinstance(modules, list) and modules:
+        for item in modules:
+            if not isinstance(item, dict):
+                continue
+            module = str(item.get("module", "")).replace("|", "\\|")
+            why = str(item.get("why", "")).replace("|", "\\|")
+            confidence = str(item.get("confidence", "medium"))
+            lines.append(f"| {module} | {why} | {confidence} |")
+    else:
+        lines.append("| — | _(none identified)_ | — |")
+
+    lines.extend(["", "## FDD sections to revisit", ""])
+    sections = estimate.get("affected_fdd_sections", [])
+    if isinstance(sections, list) and sections:
+        for section in sections:
+            lines.append(f"- {section}")
+    else:
+        lines.append("- _(none identified)_")
+
+    lines.extend(["", "## Likely file types", ""])
+    file_types = estimate.get("likely_file_types", {})
+    if isinstance(file_types, dict) and file_types:
+        for key in ("java", "js", "jsp", "config"):
+            if key in file_types:
+                lines.append(f"- **{key}:** {file_types[key]}")
+        for key, value in file_types.items():
+            if key not in {"java", "js", "jsp", "config"}:
+                lines.append(f"- **{key}:** {value}")
+    else:
+        lines.append("- _(none identified)_")
+
+    lines.extend(["", "## Risks", ""])
+    risks = estimate.get("risks", [])
+    if isinstance(risks, list) and risks:
+        for risk in risks:
+            lines.append(f"- {risk}")
+    else:
+        lines.append("- _(none identified)_")
+
+    lines.extend(["", "## Open questions", ""])
+    questions = estimate.get("open_questions", [])
+    if isinstance(questions, list) and questions:
+        for question in questions:
+            lines.append(f"- {question}")
+    else:
+        lines.append("- _(none identified)_")
+
+    lines.extend(
+        [
+            "",
+            "> This is an AI-generated estimate for planning purposes only — not a delivery commitment.",
+            "",
+            _generation_comment(f"estimate:{slug}"),
+        ]
+    )
     _write_markdown(path, "\n".join(lines).strip() + "\n", backups_root)
     return path

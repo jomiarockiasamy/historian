@@ -6,6 +6,7 @@ import asyncio
 import json
 import re
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -15,6 +16,7 @@ from anthropic import AsyncAnthropic, RateLimitError as AnthropicRateLimitError
 from historian.config import (
     get_anthropic_api_key,
     get_groq_api_key,
+    get_llm_daily_token_budget,
     get_llm_max_concurrent,
     get_llm_model,
     get_llm_provider,
@@ -53,6 +55,7 @@ GROUP_LABELS: dict[str, str] = {
 
 VALID_CHANGE_TYPES = frozenset({"feature", "fix", "refactor", "config", "docs", "other"})
 VALID_RISK_LEVELS = frozenset({"low", "medium", "high"})
+VALID_CONFIDENCE_LEVELS = frozenset({"high", "low"})
 VALID_DRIFT_STATUSES = frozenset({"green", "yellow", "red"})
 
 _anthropic_sync: anthropic.Anthropic | None = None
@@ -104,6 +107,51 @@ def _cached_commit_count() -> int:
     if not CACHE_DIR.exists():
         return 0
     return len(list(CACHE_DIR.glob("*.json")))
+
+
+PROMPT_OVERHEAD_CHARS = 800
+
+
+def estimate_commit_prompt_chars(commit: CommitRecord) -> int:
+    """Estimate prompt size for one commit summary (truncated diff + message + template)."""
+    groups = commit.file_groups or {}
+    extra = 0
+    if groups.get("jsp"):
+        extra += 120
+    if groups.get("config"):
+        extra += 120
+    return (
+        len(commit.diff_text or "")
+        + len(commit.message or "")
+        + PROMPT_OVERHEAD_CHARS
+        + extra
+    )
+
+
+def estimate_run_prompt_usage(
+    commits: list[CommitRecord],
+    *,
+    use_cache: bool = True,
+) -> dict[str, int]:
+    """Estimate total prompt size for summarizing a commit batch."""
+    uncached: list[CommitRecord] = []
+    cached_in_run = 0
+    for commit in commits:
+        if use_cache and _read_cache(commit.sha) is not None:
+            cached_in_run += 1
+        else:
+            uncached.append(commit)
+
+    commit_chars = sum(estimate_commit_prompt_chars(commit) for commit in uncached)
+    release_chars = 500 + (len(commits) * 100) if commits else 0
+    total_chars = commit_chars + release_chars
+    return {
+        "chars": total_chars,
+        "tokens": max(1, total_chars // 4),
+        "uncached": len(uncached),
+        "cached_in_run": cached_in_run,
+        "total_commits": len(commits),
+    }
 
 
 def _get_anthropic_sync() -> anthropic.Anthropic:
@@ -384,6 +432,7 @@ def _fallback_summary(commit: CommitRecord) -> dict[str, Any]:
         "meaning": headline,
         "change_type": "other",
         "risk": "low",
+        "confidence": "low",
         "affected_areas": [],
         "file_groups": commit.file_groups,
     }
@@ -392,6 +441,7 @@ def _fallback_summary(commit: CommitRecord) -> dict[str, Any]:
 def _normalize_commit_summary(raw: dict[str, Any], commit: CommitRecord) -> dict[str, Any]:
     change_type = str(raw.get("change_type", "other")).lower()
     risk = str(raw.get("risk", "low")).lower()
+    confidence = str(raw.get("confidence", "high")).lower()
     affected = raw.get("affected_areas", [])
     if not isinstance(affected, list):
         affected = [str(affected)]
@@ -403,17 +453,52 @@ def _normalize_commit_summary(raw: dict[str, Any], commit: CommitRecord) -> dict
         "meaning": str(raw.get("meaning", "")),
         "change_type": change_type if change_type in VALID_CHANGE_TYPES else "other",
         "risk": risk if risk in VALID_RISK_LEVELS else "low",
+        "confidence": confidence if confidence in VALID_CONFIDENCE_LEVELS else "high",
         "affected_areas": [str(area) for area in affected],
         "file_groups": commit.file_groups,
     }
 
 
-def _commit_prompt(commit: CommitRecord, json_reminder: bool = False) -> str:
+def _commit_prompt(
+    commit: CommitRecord,
+    json_reminder: bool = False,
+    pr_context: dict[str, Any] | None = None,
+) -> str:
     reminder = (
         "\n\nIMPORTANT: Respond with valid JSON only. No markdown fences or commentary."
         if json_reminder
         else ""
     )
+    groups = commit.file_groups or {}
+    context_lines: list[str] = []
+    if groups.get("jsp"):
+        context_lines.append(
+            "JSP files are server-rendered UI pages; describe changes in terms of "
+            "what the user sees or submits."
+        )
+    if groups.get("config"):
+        context_lines.append(
+            "Config files control deployment/runtime behavior; say what the setting controls."
+        )
+    context_block = ""
+    if context_lines:
+        context_block = "\n".join(context_lines) + "\n\n"
+
+    pr_block = ""
+    if pr_context:
+        review_comments = pr_context.get("review_comments", [])
+        if not isinstance(review_comments, list):
+            review_comments = [str(review_comments)]
+        review_lines = [f"- {text}" for text in review_comments[:10] if str(text).strip()]
+        pr_block = (
+            "Pull request context (use this for WHY, not just the diff):\n"
+            f"PR title: {pr_context.get('title', '')}\n"
+            f"PR description: {pr_context.get('description', '')}\n"
+            f"Review discussion:\n"
+            f"{chr(10).join(review_lines) if review_lines else '(none)'}\n\n"
+        )
+
+    file_groups_text = json.dumps(groups, indent=2) if groups else "{}"
     return (
         "Analyze this git commit and respond with STRICT JSON only (no markdown fences).\n"
         "Required keys:\n"
@@ -421,24 +506,32 @@ def _commit_prompt(commit: CommitRecord, json_reminder: bool = False) -> str:
         '- "meaning": 2-4 sentences on behavior change and why it matters\n'
         '- "change_type": one of feature, fix, refactor, config, docs, other\n'
         '- "risk": one of low, medium, high\n'
+        '- "confidence": one of high, low (low when the diff\'s intent is ambiguous or '
+        "the commit message contradicts the diff)\n"
         '- "affected_areas": list of module/feature names inferred from paths\n'
+        f"{context_block}"
+        f"{pr_block}"
         f"{reminder}\n\n"
         f"Commit message:\n{commit.message}\n\n"
         f"Files changed:\n{', '.join(commit.files_changed) or '(none)'}\n\n"
+        f"File groups:\n{file_groups_text}\n\n"
         f"Diff:\n{commit.diff_text or '(empty)'}"
     )
 
 
-def _fetch_commit_summary(commit: CommitRecord) -> dict[str, Any]:
+def _fetch_commit_summary(
+    commit: CommitRecord,
+    pr_context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     attempts = [
         _complete(
-            _commit_prompt(commit, json_reminder=False),
+            _commit_prompt(commit, json_reminder=False, pr_context=pr_context),
             HISTORIAN_SYSTEM,
             1024,
             json_mode=True,
         ),
         _complete(
-            _commit_prompt(commit, json_reminder=True),
+            _commit_prompt(commit, json_reminder=True, pr_context=pr_context),
             HISTORIAN_SYSTEM,
             1024,
             json_mode=True,
@@ -452,16 +545,19 @@ def _fetch_commit_summary(commit: CommitRecord) -> dict[str, Any]:
     return _fallback_summary(commit)
 
 
-async def _fetch_commit_summary_async(commit: CommitRecord) -> dict[str, Any]:
+async def _fetch_commit_summary_async(
+    commit: CommitRecord,
+    pr_context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     attempts = [
         await _complete_async(
-            _commit_prompt(commit, json_reminder=False),
+            _commit_prompt(commit, json_reminder=False, pr_context=pr_context),
             HISTORIAN_SYSTEM,
             1024,
             json_mode=True,
         ),
         await _complete_async(
-            _commit_prompt(commit, json_reminder=True),
+            _commit_prompt(commit, json_reminder=True, pr_context=pr_context),
             HISTORIAN_SYSTEM,
             1024,
             json_mode=True,
@@ -476,19 +572,112 @@ async def _fetch_commit_summary_async(commit: CommitRecord) -> dict[str, Any]:
 
 
 def _enrich_cached_summary(cached: dict[str, Any], commit: CommitRecord) -> dict[str, Any]:
-    if "date" not in cached:
-        return {**cached, "date": commit.date.strftime("%Y-%m-%d")}
-    return cached
+    enriched = dict(cached)
+    if "date" not in enriched:
+        enriched["date"] = commit.date.strftime("%Y-%m-%d")
+    if "file_groups" not in enriched:
+        enriched["file_groups"] = commit.file_groups
+    return enriched
 
 
-def summarize_commit(commit: CommitRecord, *, use_cache: bool = True) -> dict[str, Any]:
+def resolve_cached_sha(sha: str) -> str:
+    """Resolve a full or short SHA to a cached commit hash."""
+    normalized = sha.strip().lower()
+    if len(normalized) >= 40:
+        if _read_cache(normalized) is not None:
+            return normalized
+
+    matches = sorted(CACHE_DIR.glob(f"{normalized}*.json"))
+    if len(matches) == 1:
+        return matches[0].stem
+    if len(matches) > 1:
+        raise ValueError(f"Ambiguous SHA prefix {sha!r}; use a longer prefix.")
+    raise ValueError(f"No cached summary found for commit {sha!r}.")
+
+
+def append_author_answer(sha: str, text: str) -> dict[str, Any]:
+    """Append an author answer to a commit's cache JSON."""
+    full_sha = resolve_cached_sha(sha)
+    cached = _read_cache(full_sha)
+    if cached is None:
+        raise ValueError(f"No cached summary found for commit {sha!r}.")
+
+    updated = dict(cached)
+    updated["author_answer"] = text.strip()
+    updated["answered_at"] = datetime.now(timezone.utc).isoformat()
+    _write_cache(full_sha, updated)
+    return updated
+
+
+def _commit_question_prompt(commit: CommitRecord, summary: dict[str, Any]) -> str:
+    return (
+        "Write one specific, answerable question about the intent of this git change.\n"
+        "The question must be a single sentence, not rhetorical, and something the "
+        "author can answer in one or two sentences.\n"
+        "Respond with STRICT JSON only: {\"question\": \"...\"}\n\n"
+        f"Commit message:\n{commit.message}\n\n"
+        f"Headline: {summary.get('headline', '')}\n"
+        f"Meaning: {summary.get('meaning', '')}\n\n"
+        f"Diff:\n{commit.diff_text or '(empty)'}"
+    )
+
+
+def generate_commit_question(commit: CommitRecord, summary: dict[str, Any]) -> str:
+    """Ask the model for one specific question about an ambiguous high-risk commit."""
+    attempts = [
+        _complete(
+            _commit_question_prompt(commit, summary),
+            HISTORIAN_SYSTEM,
+            256,
+            json_mode=True,
+        ),
+        _complete(
+            _commit_question_prompt(commit, summary)
+            + "\n\nIMPORTANT: Respond with valid JSON only.",
+            HISTORIAN_SYSTEM,
+            256,
+            json_mode=True,
+        ),
+    ]
+    for text in attempts:
+        try:
+            parsed = _parse_json_response(text)
+            question = str(parsed.get("question", "")).strip()
+            if question:
+                return question
+        except (json.JSONDecodeError, TypeError, ValueError):
+            continue
+
+    headline = summary.get("headline", "this change")
+    return f"What problem were you solving with {headline}?"
+
+
+def _preserve_author_fields(
+    summary: dict[str, Any],
+    existing: dict[str, Any] | None,
+) -> dict[str, Any]:
+    if not existing:
+        return summary
+    merged = dict(summary)
+    for key in ("author_answer", "answered_at"):
+        if key in existing and existing[key]:
+            merged[key] = existing[key]
+    return merged
+
+
+def summarize_commit(
+    commit: CommitRecord,
+    *,
+    use_cache: bool = True,
+    pr_context: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     """Summarize a single commit, using the on-disk cache when available."""
-    if use_cache:
-        cached = _read_cache(commit.sha)
-        if cached is not None:
-            return _enrich_cached_summary(cached, commit)
+    existing = _read_cache(commit.sha)
+    if use_cache and pr_context is None and existing is not None:
+        return _enrich_cached_summary(existing, commit)
 
-    summary = _fetch_commit_summary(commit)
+    summary = _fetch_commit_summary(commit, pr_context=pr_context)
+    summary = _preserve_author_fields(summary, existing)
     _write_cache(commit.sha, summary)
     return summary
 
@@ -502,14 +691,14 @@ async def _summarize_commits_batch(
     results: list[dict[str, Any] | None] = [None] * len(commits)
 
     async def _one(index: int, commit: CommitRecord) -> None:
-        if use_cache:
-            cached = _read_cache(commit.sha)
-            if cached is not None:
-                results[index] = _enrich_cached_summary(cached, commit)
-                return
+        existing = _read_cache(commit.sha)
+        if use_cache and existing is not None:
+            results[index] = _enrich_cached_summary(existing, commit)
+            return
 
         async with semaphore:
             summary = await _fetch_commit_summary_async(commit)
+            summary = _preserve_author_fields(summary, existing)
             _write_cache(commit.sha, summary)
             results[index] = summary
 
@@ -546,10 +735,17 @@ def _release_prompt(
         "Commit summaries:",
     ]
     for summary in commit_summaries:
-        lines.append(
+        line = (
             f"- {_short_sha(summary.get('sha', ''))}: "
-            f"{summary.get('headline', '')} ({summary.get('change_type', 'other')})"
+            f"{summary.get('headline', '')} ({summary.get('change_type', 'other')}, "
+            f"risk {summary.get('risk', 'low')}, confidence {summary.get('confidence', 'high')})"
         )
+        author_answer = str(summary.get("author_answer", "") or "").strip()
+        if author_answer:
+            answered_at = str(summary.get("answered_at", "") or "").strip()
+            when = f" (answered {answered_at})" if answered_at else ""
+            line += f" Author answer{when}: {author_answer}"
+        lines.append(line)
     return "\n".join(lines)
 
 
@@ -647,9 +843,14 @@ def _drift_prompt(
         "- red: release summary clearly contradicts the section (wrong feature, removed "
         "capability, different technology, etc.)\n\n"
         "Use green or red when clearly applicable. Reserve yellow for genuinely unclear cases.\n"
+        "For green sections that need only a minor wording update to stay accurate, and for "
+        "all yellow sections, include proposed_text: the rewritten section body (no ## heading) "
+        "in the same tone and format as the original. Omit proposed_text for green sections "
+        "that need no edit and for all red sections.\n\n"
         "Respond with STRICT JSON only using this schema:\n"
         '{"sections": [{"heading": "<exact heading>", "status": "green|yellow|red", '
-        '"reason": "one sentence", "evidence_commits": ["shortsha"]}]}\n'
+        '"reason": "one sentence", "evidence_commits": ["shortsha"], '
+        '"proposed_text": "optional rewritten section body"}]}\n'
         "Include one entry per design section. Use 7-character SHAs in evidence_commits.\n"
         f"{reminder}\n\n"
         f"Design sections:\n{json.dumps(payload, indent=2)}\n\n"
@@ -689,6 +890,7 @@ def _normalize_drift_results(
                 "status": status if status in VALID_DRIFT_STATUSES else "yellow",
                 "reason": str(item.get("reason", "")),
                 "evidence_commits": [str(sha) for sha in evidence if str(sha)],
+                "proposed_text": str(item.get("proposed_text", "") or "").strip(),
             }
         )
         seen.add(heading)
@@ -701,6 +903,7 @@ def _normalize_drift_results(
                     "status": "yellow",
                     "reason": "No classification returned for this section.",
                     "evidence_commits": [],
+                    "proposed_text": "",
                 }
             )
     return normalized
@@ -736,6 +939,7 @@ def check_drift(design_doc_text: str, release_summary_md: str) -> list[dict[str,
             "status": "yellow",
             "reason": "Unable to classify automatically.",
             "evidence_commits": [],
+            "proposed_text": "",
         }
         for heading, _ in sections
     ]
