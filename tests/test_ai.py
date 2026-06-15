@@ -15,6 +15,7 @@ from historian.ai import (
     _is_daily_quota_error,
     _parse_json_response,
     _reset_clients_for_tests,
+    parse_provider_retry_seconds,
     _strip_json_fences,
     check_drift,
     estimate_commit_prompt_chars,
@@ -246,6 +247,60 @@ def test_llm_model_override(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_is_daily_quota_error_detects_daily_limit() -> None:
     exc = Exception("Rate limit reached: tokens per day exceeded for this project")
     assert _is_daily_quota_error(exc) is True
+
+
+def test_is_daily_quota_error_detects_groq_tpd() -> None:
+    exc = Exception(
+        "Error code: 429 - Rate limit reached on tokens per day (TPD): "
+        "Please try again in 6m6.336s."
+    )
+    assert _is_daily_quota_error(exc) is True
+
+
+def test_parse_provider_retry_seconds_groq_formats() -> None:
+    assert parse_provider_retry_seconds(Exception("Please try again in 45.5s")) == 45.5
+    assert parse_provider_retry_seconds(Exception("try again in 1m16.896s")) == 76.896
+    assert parse_provider_retry_seconds(Exception("try again in 6m6.336s")) == 366.336
+    assert parse_provider_retry_seconds(Exception("no delay here")) is None
+
+
+def test_complete_short_retry_waits_and_retries_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("LLM_PROVIDER", "groq")
+    calls = {"count": 0}
+    sleeps: list[float] = []
+
+    def fake_groq(*args: object, **kwargs: object) -> str:
+        calls["count"] += 1
+        if calls["count"] == 1:
+            raise Exception("Rate limit reached. Please try again in 2.5s.")
+        return "ok"
+
+    monkeypatch.setattr("historian.ai._complete_groq_sync", fake_groq)
+    monkeypatch.setattr("historian.ai.time.sleep", lambda seconds: sleeps.append(seconds))
+
+    assert _complete("hello") == "ok"
+    assert calls["count"] == 2
+    assert sleeps == [2.5]
+
+
+def test_complete_skips_short_retry_when_delay_over_120s(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("LLM_PROVIDER", "groq")
+    sleeps: list[float] = []
+
+    def fake_groq(*args: object, **kwargs: object) -> str:
+        raise Exception(
+            "Rate limit reached on tokens per day (TPD). Please try again in 6m6.336s."
+        )
+
+    monkeypatch.setattr("historian.ai._complete_groq_sync", fake_groq)
+    monkeypatch.setattr("historian.ai.time.sleep", lambda seconds: sleeps.append(seconds))
+
+    with pytest.raises(DailyQuotaExceededError):
+        _complete("hello")
+
+    assert sleeps == []
 
 
 def test_daily_quota_error_message() -> None:

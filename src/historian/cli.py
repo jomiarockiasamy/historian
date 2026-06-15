@@ -1093,8 +1093,6 @@ def agent(repo_path: Path) -> None:
         _fail(str(exc))
     except SystemExit:
         raise
-    except DailyQuotaExceededError as exc:
-        _fail(str(exc))
     except HistorianError as exc:
         _fail(str(exc))
     except Exception as exc:  # noqa: BLE001 - CLI boundary

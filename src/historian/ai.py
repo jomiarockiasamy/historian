@@ -40,6 +40,12 @@ HISTORIAN_SYSTEM = (
 CACHE_DIR = Path(".historian-cache")
 MAX_RATE_LIMIT_RETRIES = 5
 BASE_BACKOFF_SECONDS = 1.0
+MAX_SHORT_RETRY_SECONDS = 120.0
+
+_RETRY_DELAY_PATTERN = re.compile(
+    r"try again in (?:(?:(\d+)m)?(\d+(?:\.\d+)?)s|(\d+(?:\.\d+)?)\s*(?:seconds?|sec))",
+    re.IGNORECASE,
+)
 
 JSON_FENCE_PATTERN = re.compile(
     r"^```(?:json)?\s*\n?(.*?)\n?```\s*$",
@@ -203,7 +209,32 @@ def _error_text(exc: BaseException) -> str:
     body = getattr(exc, "body", None)
     if body is not None:
         parts.append(str(body))
+    message = getattr(exc, "message", None)
+    if message is not None:
+        parts.append(str(message))
     return " ".join(parts).lower()
+
+
+def _raw_error_text(exc: BaseException) -> str:
+    parts = [str(exc)]
+    body = getattr(exc, "body", None)
+    if body is not None:
+        parts.append(str(body))
+    message = getattr(exc, "message", None)
+    if message is not None:
+        parts.append(str(message))
+    return " ".join(parts)
+
+
+def parse_provider_retry_seconds(exc: BaseException) -> float | None:
+    """Parse a provider-suggested retry delay (e.g. Groq ``try again in 45.5s``)."""
+    match = _RETRY_DELAY_PATTERN.search(_raw_error_text(exc))
+    if not match:
+        return None
+    minutes = int(match.group(1) or 0)
+    seconds = float(match.group(2) or match.group(3) or 0)
+    total = minutes * 60 + seconds
+    return total if total > 0 else None
 
 
 def _is_daily_quota_error(exc: BaseException) -> bool:
@@ -216,6 +247,8 @@ def _is_daily_quota_error(exc: BaseException) -> bool:
         "day quota",
         "per day",
         "quota exceeded for metric",
+        "(tpd)",
+        " tpd",
     )
     if "daily" in message and "quota" in message:
         return True
@@ -236,10 +269,23 @@ def _handle_provider_error(exc: BaseException) -> None:
 
 def _call_sync_with_backoff(call_factory: Callable[[], str]) -> str:
     delay = BASE_BACKOFF_SECONDS
+    did_short_retry = False
     for attempt in range(MAX_RATE_LIMIT_RETRIES):
         try:
             return call_factory()
         except Exception as exc:
+            if not did_short_retry:
+                retry_seconds = parse_provider_retry_seconds(exc)
+                if (
+                    retry_seconds is not None
+                    and 0 < retry_seconds < MAX_SHORT_RETRY_SECONDS
+                ):
+                    time.sleep(retry_seconds)
+                    did_short_retry = True
+                    try:
+                        return call_factory()
+                    except Exception as retry_exc:
+                        exc = retry_exc
             if _is_daily_quota_error(exc):
                 _handle_provider_error(exc)
             if not _is_rate_limit_error(exc) or attempt == MAX_RATE_LIMIT_RETRIES - 1:
@@ -251,10 +297,23 @@ def _call_sync_with_backoff(call_factory: Callable[[], str]) -> str:
 
 async def _call_async_with_backoff(coro_factory: Callable[[], Any]) -> str:
     delay = BASE_BACKOFF_SECONDS
+    did_short_retry = False
     for attempt in range(MAX_RATE_LIMIT_RETRIES):
         try:
             return await coro_factory()
         except Exception as exc:
+            if not did_short_retry:
+                retry_seconds = parse_provider_retry_seconds(exc)
+                if (
+                    retry_seconds is not None
+                    and 0 < retry_seconds < MAX_SHORT_RETRY_SECONDS
+                ):
+                    await asyncio.sleep(retry_seconds)
+                    did_short_retry = True
+                    try:
+                        return await coro_factory()
+                    except Exception as retry_exc:
+                        exc = retry_exc
             if _is_daily_quota_error(exc):
                 _handle_provider_error(exc)
             if not _is_rate_limit_error(exc) or attempt == MAX_RATE_LIMIT_RETRIES - 1:

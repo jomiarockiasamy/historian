@@ -14,10 +14,13 @@ from rich.console import Console
 
 from historian.agent_config import AgentConfig, load_agent_config
 from historian.ai import (
+    DailyQuotaExceededError,
     check_drift,
     generate_commit_question,
     summarize_commit,
+    _is_daily_quota_error,
 )
+from historian.config import get_llm_daily_token_budget, get_llm_provider
 from historian.digest import (
     HealingCounts,
     compose_digest,
@@ -39,6 +42,11 @@ from historian.github_client import (
 from historian.renderer import render_drift_report
 
 console = Console()
+
+PR_MERGE_QUOTA_WARNING = (
+    "Scribe: daily token quota reached — this commit will be summarized "
+    "at the next release run instead"
+)
 
 
 class AgentMode(str, Enum):
@@ -153,6 +161,37 @@ def _unanswered_questions(repo: Path) -> list[dict[str, str]]:
     return pending
 
 
+def _quota_status_line(repo: Path) -> str:
+    provider = get_llm_provider()
+    budget = get_llm_daily_token_budget()
+    cached = _cached_commit_count(repo)
+    budget_text = f"{budget:,} chars/day" if budget else "off"
+    return f"Quota: {provider} provider, budget guard {budget_text}, {cached} cached"
+
+
+def handle_agent_quota_exceeded(
+    ctx: AgentContext,
+    repo: Path,
+    exc: DailyQuotaExceededError,
+) -> None:
+    """Handle daily quota exhaustion without failing merged-PR workflows."""
+    cached = exc.cached_count if exc.cached_count else _cached_commit_count(repo)
+
+    if ctx.ci_mode == AgentMode.PR_MERGE:
+        console.print(f"[yellow]{PR_MERGE_QUOTA_WARNING}[/yellow]")
+        return
+
+    if ctx.ci_mode == AgentMode.TAG_PUSH:
+        console.print("[red]Scribe: daily token quota reached.[/red]")
+        console.print(
+            f"{cached} commit(s) already cached; "
+            "re-run this job later to resume from cache."
+        )
+        raise SystemExit(1)
+
+    raise exc
+
+
 def print_agent_status(repo: Path, agent_config: AgentConfig) -> None:
     """Print a local status report when not running in CI."""
     digest = compose_digest(repo)
@@ -175,6 +214,7 @@ def print_agent_status(repo: Path, agent_config: AgentConfig) -> None:
         f"🔴 {digest.drift.red}"
     )
     console.print(f"Cached commits: {_cached_commit_count(repo)}")
+    console.print(_quota_status_line(repo))
     console.print(f"Unanswered questions: {len(unanswered)}")
     for item in unanswered[:10]:
         console.print(f"  • `{item['sha'][:7]}` {item['headline']}")
@@ -324,24 +364,35 @@ def run_agent(repo: Path, agent_config: AgentConfig, context: AgentContext | Non
     """Dispatch the agent loop based on CI context or print local status."""
     ctx = context or detect_agent_context()
 
-    if ctx.ci_mode == AgentMode.PR_MERGE:
-        if not ctx.merge_commit_sha:
-            raise ValueError("Merged PR context detected but merge_commit_sha is missing.")
-        run_record_agent(
-            repo,
-            agent_config,
-            sha=ctx.merge_commit_sha,
-            pr_number=ctx.pr_number,
-            repo_slug=ctx.repo_slug,
-        )
-        return
+    try:
+        if ctx.ci_mode == AgentMode.PR_MERGE:
+            if not ctx.merge_commit_sha:
+                raise ValueError("Merged PR context detected but merge_commit_sha is missing.")
+            run_record_agent(
+                repo,
+                agent_config,
+                sha=ctx.merge_commit_sha,
+                pr_number=ctx.pr_number,
+                repo_slug=ctx.repo_slug,
+            )
+            return
 
-    if ctx.ci_mode == AgentMode.TAG_PUSH:
-        if not ctx.tag:
-            raise ValueError("Tag push context detected but tag name is missing.")
-        previous = resolve_previous_tag(repo, ctx.tag)
-        console.print(f"[dim]Documenting {previous}..{ctx.tag}[/dim]")
-        run_release_agent(repo, agent_config, from_ref=previous, to_ref=ctx.tag)
-        return
+        if ctx.ci_mode == AgentMode.TAG_PUSH:
+            if not ctx.tag:
+                raise ValueError("Tag push context detected but tag name is missing.")
+            previous = resolve_previous_tag(repo, ctx.tag)
+            console.print(f"[dim]Documenting {previous}..{ctx.tag}[/dim]")
+            run_release_agent(repo, agent_config, from_ref=previous, to_ref=ctx.tag)
+            return
 
-    print_agent_status(repo, agent_config)
+        print_agent_status(repo, agent_config)
+    except DailyQuotaExceededError as exc:
+        handle_agent_quota_exceeded(ctx, repo, exc)
+    except Exception as exc:
+        if _is_daily_quota_error(exc):
+            handle_agent_quota_exceeded(
+                ctx,
+                repo,
+                DailyQuotaExceededError(_cached_commit_count(repo), str(exc)),
+            )
+        raise
